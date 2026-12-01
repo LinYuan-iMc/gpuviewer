@@ -16,6 +16,12 @@ from pathlib import Path
 
 CLIENT = Path(__file__).resolve().parents[2] / "client"
 
+# Qt qFatal → abort() 的退出码因平台而异（按无符号 32 位表示）：
+#   Windows：快速失败异常 STATUS_STACK_BUFFER_OVERRUN = 0xC0000409
+#   Linux：进程被 SIGABRT 终止，subprocess 返回 -6 → 0xFFFFFFFA
+# 两者都确指"被 abort"，其它任何退出码（如 1 = Python 异常）都不算。
+ABORT_EXIT_CODES = frozenset({0xC0000409, 0xFFFFFFFA})
+
 
 def _run_isolated(body: str, log_path: Path) -> tuple[int, str, str]:
     """子进程执行 body，返回 (退出码, 日志文本, stdout)。日志重定向到 log_path。"""
@@ -48,7 +54,8 @@ def _entry(log_path: Path) -> str:
 
 
 def test_qt_fatal_message_is_written_to_log(tmp_path):
-    """Qt 致命断言 → 进程被 abort（0xC0000409），但日志里必须留下断言文本。"""
+    """Qt 致命断言 → 进程被 abort（Windows 0xC0000409 / Linux SIGABRT），
+    但日志里必须留下断言文本。"""
     log = tmp_path / "client.log"
     code = _entry(log) + textwrap.dedent("""
         m._install_qt_message_handler()
@@ -60,7 +67,7 @@ def test_qt_fatal_message_is_written_to_log(tmp_path):
         time.sleep(1.5)
     """)
     exit_code, text, _ = _run_isolated(code, log)
-    assert exit_code == 0xC0000409, "期望被 Qt abort，实际 0x%08X" % exit_code
+    assert exit_code in ABORT_EXIT_CODES, "期望被 Qt abort，实际 0x%08X" % exit_code
     assert "QThread: Destroyed while thread" in text, "致命消息未落盘"
     assert "QtFATAL" in text
 

@@ -588,6 +588,11 @@ def test_history_curves_not_view_clipped(qapp):
             assert not item.opts.get("autoDownsample"), "autoDownsample 被重新启用"
 
 
+# Qt qFatal → abort() 的退出码因平台而异（无符号 32 位）：
+# Windows 快速失败 0xC0000409；Linux 被 SIGABRT 终止 → -6 → 0xFFFFFFFA。
+ABORT_EXIT_CODES = frozenset({0xC0000409, 0xFFFFFFFA})
+
+
 def _thread_lifetime_outcome(mode):
     """在子进程里对真实 HistoryPage 执行"慢查询未完成就切换"，
     返回子进程退出码。崩溃会杀掉整个进程，所以必须隔离子进程验证。
@@ -677,4 +682,4 @@ def test_legacy_discard_reproduces_the_crash():
     """对照：旧的"等不到就丢弃"逻辑确实会崩——证明上面的回归测试有效，
     不是无论如何都通过的假绿。"""
     code, _ = _thread_lifetime_outcome("legacy")
-    assert code == 0xC0000409, "期望旧逻辑崩溃 0xC0000409，实际 0x%08X" % code
+    assert code in ABORT_EXIT_CODES, "期望旧逻辑被 Qt abort，实际 0x%08X" % code
