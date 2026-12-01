@@ -192,9 +192,14 @@ def _run_or_read(cmd, fallback_path):
         return ""
 
 
-def _nvidia_launch(base):
-    """并行预取三路 nvidia-smi：串行各 ~0.4-0.6s 是探针耗时主因。
-    fixture 模式（gpu.txt 存在）返回 (None, None, None) 走文件路径。"""
+def _nvidia_launch(base, want_pmon=True):
+    """并行预取 nvidia-smi：串行各 ~0.4-0.6s 是探针耗时主因。
+    fixture 模式（gpu.txt 存在）返回 (None, None, None) 走文件路径。
+
+    want_pmon=False 时不起 pmon：逐进程利用率需要驱动开 accounting 模式
+    （root 权限），未开启时 pmon 的列恒为 "-"，却是最慢的一次调用
+    （拥挤的共享机上实测 0.7~1.7s，占探针耗时一半以上）。由常驻的 daemon
+    探测一次后经 argv 下发是否需要。"""
     if os.path.exists(base + "/nvidia-smi-gpu.txt"):
         return None, None, None
     try:
@@ -206,8 +211,10 @@ def _nvidia_launch(base):
             ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,process_name,"
              "used_memory", "--format=csv,noheader,nounits"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        pm = subprocess.Popen(["nvidia-smi", "pmon", "-c", "1"],
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        pm = None
+        if want_pmon:
+            pm = subprocess.Popen(["nvidia-smi", "pmon", "-c", "1"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         return pg, pp, pm
     except Exception:
         return None, None, None
@@ -264,6 +271,90 @@ def _parse_pmon(text):
     return out
 
 
+def _proc_meta_from_proc(pids, base="/proc"):
+    """直接读 /proc/<pid>/ 取进程元信息，替代 `ps -o ... -p <pids>`。
+
+    高负载共享机上 procps 的 ps 即便带 -p 过滤也要 1.1~1.5s（它先扫一遍
+    /proc 建缓存）；而占卡进程只有十几个，直读各自的 stat/status/cmdline
+    是毫秒级。字段口径与 ps 保持一致：
+      user  ← status:Uid → passwd（与 read_top 同源）
+      etime ← stat:starttime 与 /proc/uptime 推算，格式 [[dd-]hh:]mm:ss
+      pcpu  ← (utime+stime)/clk / 存活秒数 ×100（ps 的 %CPU 同为生命周期均值）
+      rss   ← stat:rss × 页大小（KB）
+      pmem  ← rss / MemTotal ×100
+      args  ← cmdline
+    读不到的 pid 不进结果（由调用方回退 ps 路径）。
+    """
+    passwd = {}
+    for line in _read_first([base + "/passwd", "/etc/passwd"]).splitlines():
+        f = line.split(":")
+        if len(f) >= 7:
+            passwd[f[2]] = f[0]
+    try:
+        clk = os.sysconf("SC_CLK_TCK")
+    except (ValueError, OSError, AttributeError):
+        clk = 100
+    try:
+        page = os.sysconf("SC_PAGE_SIZE")
+    except (ValueError, OSError, AttributeError):
+        page = 4096
+    uptime = 0.0
+    try:
+        uptime = float(_read(base + "/uptime").split()[0])
+    except (IOError, OSError, ValueError, IndexError):
+        uptime = 0.0                  # 读不到则 alive<=0，全部 pid 落空 → 调用方回退 ps
+    mem_total_kb = 0.0
+    try:
+        for line in _read(base + "/meminfo").splitlines():
+            if line.startswith("MemTotal:"):
+                mem_total_kb = float(line.split()[1])
+                break
+    except (IOError, OSError, ValueError, IndexError):
+        mem_total_kb = 0.0            # 读不到则 pmem 置 None（显示 --），不影响其它字段
+
+    def fmt_etime(sec):
+        sec = int(max(sec, 0))
+        d, rem = divmod(sec, 86400)
+        h, rem = divmod(rem, 3600)
+        m, s = divmod(rem, 60)
+        return ("%d-%02d:%02d:%02d" % (d, h, m, s) if d else
+                ("%02d:%02d:%02d" % (h, m, s) if h else "%02d:%02d" % (m, s)))
+
+    meta = {}
+    for pid in pids:
+        d = base + "/" + pid + "/"
+        try:
+            stat = _read(d + "stat")
+            head, rest = stat.split("(", 1)
+            tail = rest[rest.rindex(")") + 2:].split()
+            if head.strip() != pid:
+                continue
+            utime, stime, starttime = int(tail[11]), int(tail[12]), int(tail[19])
+            rss_kb = int(tail[21]) * page // 1024
+            alive = uptime - starttime / float(clk)
+            if alive <= 0:
+                continue
+            cpu = ((utime + stime) / float(clk)) * 100.0 / alive
+            uid = ""
+            for line in _read(d + "status").splitlines():
+                if line.startswith("Uid:"):
+                    parts = line.split()
+                    uid = parts[1] if len(parts) > 1 else ""
+                    break
+            cmd = _read(d + "cmdline").replace("\x00", " ").strip()
+            pmem = (rss_kb / mem_total_kb * 100.0) if mem_total_kb else None
+            meta[pid] = {
+                "user": passwd.get(uid, uid or "?"),
+                "elapsed": fmt_etime(alive),
+                "cpu_pct": round(cpu, 1),
+                "host_mem_pct": None if pmem is None else round(pmem, 1),
+                "host_mem_kb": float(rss_kb),
+                "command": cmd}
+        except (IOError, OSError, IndexError, ValueError):
+            continue                       # 进程已退出/无权限：交给调用方回退
+    return meta
+
+
 def read_gpu_processes(base="/proc", gpus=None, text=None, pmon_text=None):
     gpus = gpus or []
     if text is None:
@@ -284,32 +375,44 @@ def read_gpu_processes(base="/proc", gpus=None, text=None, pmon_text=None):
         return []
     uuid_to_idx = {g["uuid"]: g["index"] for g in gpus}
     pids = [r[1] for r in rows if len(r) >= 4]
-    ps = _run_or_read(["ps", "-o", "pid=,user=,etime=,pcpu=,pmem=,rss=,args=",
-                       "-p", ",".join(pids)], base + "/ps-gpu.txt")
+
+    # 元信息来源优先级：/proc 直读（毫秒级）→ ps 兜底。
+    # fixture 模式（有 ps-gpu.txt）仍走 ps 文本，保证既有测试数据路径不变。
     meta = {}
-    for line in ps.strip().splitlines():
-        parts = line.strip().split(None, 6)
-        if (len(parts) >= 6 and _num(parts[3]) is not None
-                and _num(parts[4]) is not None and _num(parts[5]) is not None):
-            # 新格式: pid user etime pcpu pmem rss args——第3-5位必为数值，
-            # 以此与旧 4 字段 fixture（第3位起是命令行）消歧
-            meta[parts[0]] = (parts[1], parts[2], parts[3], parts[4],
-                              parts[5], parts[6] if len(parts) == 7 else "")
-        elif len(parts) >= 4:                     # 旧 fixture: pid user etime args
-            meta[parts[0]] = (parts[1], parts[2], None, None, None,
-                              " ".join(parts[3:]))
+    ps_file = base + "/ps-gpu.txt"
+    if not os.path.exists(ps_file):
+        meta = _proc_meta_from_proc(pids, base)
+    missing = [p for p in pids if p not in meta]
+    if missing:
+        ps = _run_or_read(["ps", "-o", "pid=,user=,etime=,pcpu=,pmem=,rss=,args=",
+                           "-p", ",".join(missing)], ps_file)
+        for line in ps.strip().splitlines():
+            parts = line.strip().split(None, 6)
+            if (len(parts) >= 6 and _num(parts[3]) is not None
+                    and _num(parts[4]) is not None and _num(parts[5]) is not None):
+                # 新格式: pid user etime pcpu pmem rss args——第3-5位必为数值，
+                # 以此与旧 4 字段 fixture（第3位起是命令行）消歧
+                meta[parts[0]] = {"user": parts[1], "elapsed": parts[2],
+                                  "cpu_pct": _num(parts[3]),
+                                  "host_mem_pct": _num(parts[4]),
+                                  "host_mem_kb": _num(parts[5]),
+                                  "command": parts[6] if len(parts) == 7 else ""}
+            elif len(parts) >= 4:                 # 旧 fixture: pid user etime args
+                meta[parts[0]] = {"user": parts[1], "elapsed": parts[2],
+                                  "cpu_pct": None, "host_mem_pct": None,
+                                  "host_mem_kb": None, "command": " ".join(parts[3:])}
     out = []
     for r in rows:
         if len(r) < 4:
             continue
-        user, elapsed, cpu, pmem, rss, args = meta.get(
-            r[1], ("?", "?", None, None, None, r[2]))
+        m = meta.get(r[1]) or {}
         sm, bw = pmon.get(r[1], (None, None))
-        out.append({"pid": int(r[1]), "user": user, "command": args,
+        out.append({"pid": int(r[1]), "user": m.get("user", "?"),
+                    "command": m.get("command") or r[2],
                     "gpu_mem_mb": _num(r[3]), "gpu_index": uuid_to_idx.get(r[0]),
-                    "elapsed": elapsed,
-                    "cpu_pct": _num(cpu), "host_mem_pct": _num(pmem),
-                    "host_mem_kb": _num(rss),
+                    "elapsed": m.get("elapsed", "?"),
+                    "cpu_pct": m.get("cpu_pct"), "host_mem_pct": m.get("host_mem_pct"),
+                    "host_mem_kb": m.get("host_mem_kb"),
                     "sm_pct": sm, "mem_bw_pct": bw})
     return out
 
@@ -372,8 +475,22 @@ def read_top(base="/proc", n=10):
     return top_cpu, top_mem
 
 
+def pmon_has_data(text):
+    """pmon 输出里是否存在任何数值型利用率列（驱动开了 accounting 才有）。"""
+    if not text:
+        return False
+    for line in text.strip().splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = line.split(None, 7)
+        if len(parts) >= 5 and parts[1].isdigit():
+            if _num(parts[3]) is not None or _num(parts[4]) is not None:
+                return True
+    return False
+
+
 # ---------- 组装 ----------
-def collect(base="/proc", interval=0.2, top_n=10):
+def collect(base="/proc", interval=0.2, top_n=10, want_pmon=True):
     errors = []
 
     def safe(fn, *a, **k):
@@ -383,27 +500,37 @@ def collect(base="/proc", interval=0.2, top_n=10):
             errors.append("%s: %s" % (getattr(fn, "__name__", "?"), e))
             return None
 
-    pg, pp, pm = _nvidia_launch(base)      # 先并行点火，与下面的 /proc 读取重叠
+    pg, pp, pm = _nvidia_launch(base, want_pmon)    # 先并行点火，与 /proc 读取重叠
     host = safe(read_host, base)
     cpu = safe(read_cpu, base, interval)
     mem = safe(read_mem, base)
     disks = safe(read_disks, base)
     net = safe(read_net, base)
+    # read_top 遍历全部 /proc/<pid>（高负载机上 0.5s），且不依赖 nvidia-smi
+    # 的结果——必须放在收割之前与三路 nvidia-smi 重叠，否则白等一个窗口。
+    top = safe(read_top, base, top_n) or ([], [])
     g_text, a_text, pm_text = (_nvidia_collect(pg), _nvidia_collect(pp),
                                _nvidia_collect(pm))
     gpus = safe(read_gpus, base, g_text)
     gprocs = safe(read_gpu_processes, base, gpus or [], a_text, pm_text)
-    top = safe(read_top, base, top_n) or ([], [])
     return {"ts": time.time(), "errors": errors,
             "host": host or {}, "cpu": cpu or {}, "memory": mem or {},
             "disks": disks or [], "gpus": gpus or [], "gpu_processes": gprocs or [],
-            "net": net or [], "top_cpu": top[0], "top_mem": top[1]}
+            "net": net or [], "top_cpu": top[0], "top_mem": top[1],
+            # 供 daemon 判断 pmon 是否值得继续跑：本次是否执行 + 是否出了数据
+            "pmon_ran": pm is not None,
+            "pmon_ok": pmon_has_data(pm_text)}
 
 
 def main():
-    # 执行参数：sys.argv[1] 为 top_n（由 runner 在载荷尾部追加，见 runner.py）
+    # 执行参数（由 runner 在载荷尾部追加，见 runner.py）：
+    #   sys.argv[1] = top_n
+    #   sys.argv[2] = want_pmon（"0" 关闭逐进程利用率采样，缺省开启）
     n = int(sys.argv[1]) if len(sys.argv) > 1 else 10
-    json.dump(collect(top_n=n), sys.stdout)
+    want_pmon = True
+    if len(sys.argv) > 2 and sys.argv[2] == "0":
+        want_pmon = False
+    json.dump(collect(top_n=n, want_pmon=want_pmon), sys.stdout)
 
 
 if __name__ == "__main__":

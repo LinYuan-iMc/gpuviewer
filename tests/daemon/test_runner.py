@@ -92,16 +92,17 @@ def test_make_runner_passthrough_top_n():
 
 
 def test_remote_cmd_appends_top_n():
-    """I-2：远程命令在管道后追加执行参数（python3 - <N>）。"""
+    """I-2：远程命令在管道后追加执行参数（python3 - <N> <pmon>）。"""
     cmd = runner._remote_cmd(5)
-    assert cmd.startswith("echo ") and cmd.endswith("| python3 - 5")
+    assert cmd.startswith("echo ") and cmd.endswith("| python3 - 5 1")
     assert runner.PROBE_B64 in cmd
+    assert runner._remote_cmd(5, want_pmon=False).endswith("| python3 - 5 0")
 
 
 @pytest.mark.asyncio
 async def test_local_runner_argv_carries_top_n(monkeypatch):
-    """I-2：LocalRunner 以 `python -c <code> <N>` 启动——-c 代码后的 argv
-    成为被 exec 探针的 sys.argv[1]。"""
+    """I-2：LocalRunner 以 `python -c <code> <N> <pmon>` 启动——-c 代码后的 argv
+    成为被 exec 探针的 sys.argv[1:]（top_n，及是否跑 pmon）。"""
     seen = {}
 
     class FakeProc:
@@ -123,7 +124,8 @@ async def test_local_runner_argv_carries_top_n(monkeypatch):
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create)
     out = await runner.LocalRunner(top_n=3).run(timeout=2)
     assert out == {"ts": 1.0}
-    assert seen["argv"][1] == "-c" and seen["argv"][-1] == "3"
+    assert seen["argv"][1] == "-c"
+    assert seen["argv"][-2:] == ("3", "1")       # 首探：pmon 开启
 
 
 def test_probe_script_main_accepts_top_n():
