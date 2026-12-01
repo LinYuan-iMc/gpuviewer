@@ -316,6 +316,7 @@ class HistoryPage(QScrollArea):
         self._server_name = ""
         self._hours = 1.0
         self._fetching = None
+        self._retired: list = []           # 仍在运行、已让出 _fetching 的旧 fetcher（保活防析构崩溃）
         self._ifaces: list[str] = ["eth0"]  # 收到快照前的回退
         self._gpu_n = 0                     # 各机最大 GPU 数（快照驱动）
         # TensorBoard 三件套状态：平滑系数 / 序列可见性 / 最近载荷
@@ -626,14 +627,36 @@ class HistoryPage(QScrollArea):
         self._error_label.show()
 
     def _reap_fetcher(self):
+        """收掉在途 fetcher，保证同一时刻只有一条历史查询。
+
+        绝不丢弃仍在运行的 QThread：Qt 对"运行中被析构的 QThread"直接
+        qFatal → abort（Windows 事件日志签名 Qt6Core.dll 0xC0000409）。
+        7d 查询在服务端要 11~14s，远超下方的同步等待——等不到的线程转入
+        _retired 保活，由其 finished 信号（排队回主线程）再清理。
+        """
         f, self._fetching = self._fetching, None
         if f is None or not getattr(f, "isRunning", lambda: False)():
             return
         for name in ("done", "failed"):
             sig = getattr(f, name, None)
             if sig is not None and hasattr(sig, "disconnect"):
-                sig.disconnect()
-        f.wait(6000)
+                try:
+                    sig.disconnect()
+                except (TypeError, RuntimeError):
+                    pass                 # 未连接任何槽 / C++ 对象已失效
+        if f.wait(6000):
+            return                       # 已在时限内结束：可安全丢弃
+        # 仍在运行：保活到自然结束。finished 是 QThread 自带信号，经队列连接
+        # 回到主线程执行删除——此时线程已停止，deleteLater 析构是安全的。
+        self._retired.append(f)
+        f.finished.connect(lambda t=f: self._retire_done(t))
+
+    def _retire_done(self, f):
+        try:
+            self._retired.remove(f)
+        except ValueError:
+            pass
+        f.deleteLater()
 
     def _on_done(self, key, payload: dict):
         self._cache.put(key, payload)
@@ -992,3 +1015,8 @@ class HistoryPage(QScrollArea):
 
     def shutdown(self):
         self._reap_fetcher()
+        # 退休名单里可能还有未跑完的旧查询：主窗销毁会连带析构它们，而线程
+        # 若仍在运行即触发 Qt abort（退出瞬间的闪退）。逐个等到真正结束。
+        for f in list(self._retired):
+            f.wait()
+        self._retired.clear()

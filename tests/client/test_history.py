@@ -586,3 +586,95 @@ def test_history_curves_not_view_clipped(qapp):
         for item in plot.getPlotItem().listDataItems():
             assert not item.opts.get("clipToView"), "clipToView 被重新启用"
             assert not item.opts.get("autoDownsample"), "autoDownsample 被重新启用"
+
+
+def _thread_lifetime_outcome(mode):
+    """在子进程里对真实 HistoryPage 执行"慢查询未完成就切换"，
+    返回子进程退出码。崩溃会杀掉整个进程，所以必须隔离子进程验证。
+    mode: "fixed"=当前实现；"legacy"=用旧式丢弃逻辑替换 _reap_fetcher。"""
+    import subprocess
+    import sys
+    import textwrap
+    code = textwrap.dedent(r"""
+        import sys, time
+        sys.path.insert(0, %(client)r)
+        from PySide6.QtCore import QThread, QTimer, QCoreApplication
+        from PySide6.QtWidgets import QApplication
+        app = QApplication([])
+
+        from PySide6.QtCore import Signal
+
+        class SlowFetcher(QThread):
+            done = Signal(object)
+            failed = Signal(str)
+            def __init__(self, base, token, sid, keys, t_from, t_to, max_points=500):
+                super().__init__()
+                self.key = (sid, (t_to - t_from) / 3600.0)
+            def run(self):
+                time.sleep(4)              # 模拟 7d 查询：远超同步等待上限
+
+        import gpuviewer_client.ui.history_page as hp
+        hp.HistoryFetcher = SlowFetcher
+        if %(legacy)r:
+            def legacy_reap(self):
+                f, self._fetching = self._fetching, None
+                if f is None or not f.isRunning():
+                    return
+                f.wait(300)                # 等不到 → 丢弃（旧行为）
+            hp.HistoryPage._reap_fetcher = legacy_reap
+            hp.HistoryPage._WAIT_MS = 300
+
+        class S:
+            base_url, token = "http://x", "t"
+        page = hp.HistoryPage(S())
+        page.show_history("l40", 168.0)        # 发起慢查询
+        app.processEvents()
+        page.show_history("rtx4090", 168.0)    # 未完成就切换 → 触发 _reap_fetcher
+        app.processEvents()
+        if %(shutdown_early)r:
+            # 慢查询此刻仍在运行、已转入退休名单；模拟"用户直接关窗口"。
+            # shutdown() 必须等它真正结束——否则随后的进程收尾会析构运行中的
+            # QThread → abort（退出瞬间闪退）。这里会阻塞到线程睡完（~4s）。
+            page.shutdown()
+            assert not page._retired, "shutdown 后退休名单应已清空"
+            print("SHUTDOWN_RETURNED")
+            import sys as _s; _s.stdout.flush()
+        end = time.time() + 9
+        while time.time() < end:               # 跑事件循环，等线程结束
+            app.processEvents()
+            time.sleep(0.05)
+    """ % {"client": str(__import__("pathlib").Path(__file__).resolve().parents[2] / "client"),
+           "legacy": mode == "legacy", "shutdown_early": mode == "shutdown"})
+    import os
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
+        f.write(code)
+        path = f.name
+    try:
+        p = subprocess.run([sys.executable, path], capture_output=True, text=True, timeout=120)
+        return (p.returncode & 0xFFFFFFFF), p.stderr + "|STDOUT|" + p.stdout
+    finally:
+        os.unlink(path)
+
+
+def test_shutdown_waits_for_retired_fetchers():
+    """慢查询转入退休名单后用户直接关窗口：shutdown() 必须等它结束再返回，
+    进程干净退出（否则退出瞬间析构运行中的 QThread → 闪退）。"""
+    code, out = _thread_lifetime_outcome("shutdown")
+    assert code == 0, "关闭时崩溃 0x%08X\n%s" % (code, out[-600:])
+    assert "SHUTDOWN_RETURNED" in out, out[-600:]     # 确实走到了 shutdown 之后
+
+
+def test_slow_fetcher_not_destroyed_while_running():
+    """回归（2026-11-25 / 12-01 两次闪退，Windows 事件 0xC0000409 @ Qt6Core）：
+    7d 历史查询耗时超过 _reap_fetcher 的同步等待上限时，仍在运行的 QThread
+    被丢弃 → Qt qFatal → abort。修复后子进程必须正常退出。"""
+    code, err = _thread_lifetime_outcome("fixed")
+    assert code == 0, "客户端因 QThread 被运行中析构而崩溃 (0x%08X)\n%s" % (code, err[-600:])
+
+
+def test_legacy_discard_reproduces_the_crash():
+    """对照：旧的"等不到就丢弃"逻辑确实会崩——证明上面的回归测试有效，
+    不是无论如何都通过的假绿。"""
+    code, _ = _thread_lifetime_outcome("legacy")
+    assert code == 0xC0000409, "期望旧逻辑崩溃 0xC0000409，实际 0x%08X" % code
