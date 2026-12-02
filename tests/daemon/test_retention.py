@@ -1,10 +1,13 @@
 from pathlib import Path
 
 import pytest
+from gpuviewer_daemon import storage as st
 from gpuviewer_daemon.storage import Storage
 
 
-def test_aggregate_and_prune_multi_server(tmp_path: Path, make_snapshot):
+def test_aggregate_and_prune_multi_server(tmp_path: Path, make_snapshot, monkeypatch):
+    # 数据在清理线前 12 小时：聚合要跨 144 片，片间让步（每片睡 10ms）只拖慢测试，不影响语义
+    monkeypatch.setattr(st, "_PRUNE_YIELD_S", 0)
     s = Storage(tmp_path / "t.db")
     try:
         now = 2_000_000.0
@@ -31,7 +34,8 @@ def test_aggregate_and_prune_multi_server(tmp_path: Path, make_snapshot):
         s.close()
 
 
-def test_aggregate_and_prune(tmp_path: Path, make_snapshot):
+def test_aggregate_and_prune(tmp_path: Path, make_snapshot, monkeypatch):
+    monkeypatch.setattr(st, "_PRUNE_YIELD_S", 0)
     s = Storage(tmp_path / "t.db")
     try:
         now = 2_000_000.0

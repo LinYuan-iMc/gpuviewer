@@ -9,8 +9,12 @@ log = logging.getLogger("gpuviewer.retention")
 
 # 清理分批：每批单独持锁并提交，批间让出锁——采样写入得以穿插。
 # 冷缓存实测：四表全表扫描 103s vs 走 ts 索引分批删除 10 万行 3.3s。
-_PRUNE_BATCH = 5000
+_PRUNE_BATCH = 2000
 _PRUNE_YIELD_S = 0.01
+# 聚合分片：每条语句只处理约 5 分钟的原始行。冷缓存下"整小时一条语句"单次
+# 占锁 10~17s（daemon 自己的那轮：聚合 25.7s、采样断档最长 17s）——分片后
+# 同盘冷缓存副本实测单次占锁最长 0.3s，片间让步让采样写入穿插。
+_AGG_SLICE_MIN = 5
 _SLOW_JOB_S = 30.0            # 保留任务超过此时长即告警（正常为数秒）
 
 _STATIC = {"cpu_total": "cpu_total", "load1": "load1", "load5": "load5", "load15": "load15",
@@ -62,18 +66,18 @@ _AGG_SPECS = [
      "INSERT INTO {agg} SELECT server_id, CAST(ts/60 AS INTEGER)*60, AVG(cpu_total), "
      "AVG(load1), AVG(load5), AVG(load15), AVG(mem_total), AVG(mem_used), "
      "AVG(mem_avail), AVG(swap_total), AVG(swap_used), AVG(uptime_s) "
-     "FROM {raw} INDEXED BY {tsix} WHERE server_id = ? AND ts > ? AND ts < ? GROUP BY server_id, 2"),
+     "FROM {raw} INDEXED BY {tsix} WHERE server_id = ? AND ts >= ? AND ts < ? GROUP BY server_id, 2"),
     ("gpu_samples", "gpu_samples_agg",
      "INSERT INTO {agg} SELECT server_id, CAST(ts/60 AS INTEGER)*60, gpu_index, AVG(util), "
      "AVG(mem_util), AVG(mem_used), AVG(mem_total), AVG(temp), AVG(power_draw), "
-     "AVG(power_limit), AVG(fan) FROM {raw} INDEXED BY {tsix} WHERE server_id = ? AND ts > ? AND ts < ? "
+     "AVG(power_limit), AVG(fan) FROM {raw} INDEXED BY {tsix} WHERE server_id = ? AND ts >= ? AND ts < ? "
      "GROUP BY server_id, 2, gpu_index"),
     ("net_samples", "net_samples_agg",
      "INSERT INTO {agg} SELECT server_id, CAST(ts/60 AS INTEGER)*60, iface, AVG(rx), "
-     "AVG(tx) FROM {raw} INDEXED BY {tsix} WHERE server_id = ? AND ts > ? AND ts < ? GROUP BY server_id, 2, iface"),
+     "AVG(tx) FROM {raw} INDEXED BY {tsix} WHERE server_id = ? AND ts >= ? AND ts < ? GROUP BY server_id, 2, iface"),
     ("disk_samples", "disk_samples_agg",
      "INSERT INTO {agg} SELECT server_id, CAST(ts/60 AS INTEGER)*60, mount, AVG(used), "
-     "AVG(total), AVG(avail), AVG(pct) FROM {raw} INDEXED BY {tsix} WHERE server_id = ? AND ts > ? AND ts < ? "
+     "AVG(total), AVG(avail), AVG(pct) FROM {raw} INDEXED BY {tsix} WHERE server_id = ? AND ts >= ? AND ts < ? "
      "GROUP BY server_id, 2, mount"),
 ]
 
@@ -81,6 +85,15 @@ _AGG_SPECS = [
 def _ts_index(raw_table: str) -> str:
     """原始表上 (ts) 索引的名字——由 _SCHEMA 在启动时保证存在（ix_<表名>_ts）。"""
     return "ix_%s_ts" % raw_table
+
+
+def _next_slice_end(t: float, cutoff: float) -> float:
+    """从 t 起下一片的结束时刻。
+
+    片界落在整分钟上（聚合按分钟分桶，片界不能把同一个桶切到两片里）；
+    长度不足 _AGG_SLICE_MIN 分钟；末片止于窗口终点 cutoff；始终大于 t。
+    """
+    return min(float(cutoff), float((int(t // 60) + _AGG_SLICE_MIN) * 60))
 
 
 class Storage:
@@ -257,17 +270,10 @@ class Storage:
                 wm = self._with_lock(lambda: self._watermark(wm_key))
                 sql = tmpl.format(raw=raw_table, agg=agg_table,
                                   tsix=_ts_index(raw_table))
-
-                def _aggregate(sql=sql, srv=srv, wm=wm, wm_key=wm_key):
-                    self._db.execute(sql, (srv, wm, raw_cutoff))
-                    self._db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)",
-                                     (wm_key, raw_cutoff))
-
-                self._with_lock(_aggregate)
+                self._aggregate_window(sql, raw_table, srv, wm, raw_cutoff, wm_key)
                 if self._closing:
                     return
-                # 聚合语句之间同样让步：锁不保证先来先得，不让的话等锁的采样写入
-                # 要等好几条语句连着跑完（冷缓存实测单次断档 ~4s；让步后约一条语句的时长）
+                # 表与表、机与机之间同样让步：锁不保证先来先得
                 self._yield_between_batches()
             self._with_lock(self._db.commit)
         t_prune = time.monotonic()
@@ -279,6 +285,45 @@ class Storage:
         msg = ("保留任务完成：聚合 %.1fs，清理 %.1fs（删 %d 行），合计 %.1fs",
                t_prune - t0, time.monotonic() - t_prune, pruned, total)
         (log.warning if total > _SLOW_JOB_S else log.info)(*msg)
+
+    def _oldest_ts(self, table: str) -> float:
+        """表里最早的原始行时间（走 ts 索引，瞬时）。"""
+        row = self._with_lock(lambda: self._db.execute(
+            "SELECT MIN(ts) FROM %s" % table).fetchone())
+        return float(row[0]) if row and row[0] is not None else 0.0
+
+    def _aggregate_window(self, sql: str, raw_table: str, srv: str, wm: float,
+                          cutoff: float, wm_key: str) -> None:
+        """把 [起点, cutoff) 内的原始行按小片聚合成分钟级。
+
+        每片单独持锁，做完一片就把水位线推进到该片结束时刻，片间让步：
+        - 单次占锁时长有上限：采样写入最多等一片（约 5 分钟的数据），而不是整小时
+        - 中途中断（关闭、异常）后，下次从已完成的那一片继续——不重复、不遗漏
+
+        片与片是首尾相接的半开区间 [t, end)：水位线的含义是"ts < 水位线的行已聚合"，
+        续跑从 [水位线, …) 起，恰好接上（片界若用开区间，恰好落在整分钟上的行会两边都不算）。
+        聚合表没有唯一键、是纯 INSERT，重叠即重复行——所以区间只能这样首尾相接。
+
+        起点取"水位线"与"表里最早的原始行"中较晚者：首次运行时水位线为 0，
+        若不夹住，会从 1970 年起逐片空转（每片之间还让步一次）；表里没有原始行
+        （MIN(ts) 为 NULL → 0）时同理，直接无事可做。
+        """
+        oldest = self._oldest_ts(raw_table)
+        if oldest <= 0.0:
+            return
+        t = max(wm, oldest)
+        while t < cutoff and not self._closing:
+            end = _next_slice_end(t, cutoff)
+
+            def _one(sql=sql, srv=srv, t=t, end=end, wm_key=wm_key):
+                self._db.execute(sql, (srv, t, end))
+                self._db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)",
+                                 (wm_key, end))
+
+            self._with_lock(_one)
+            t = end
+            if t < cutoff:
+                self._yield_between_batches()
 
     def db_size(self) -> int:
         for suffix in ("", "-wal", "-shm"):

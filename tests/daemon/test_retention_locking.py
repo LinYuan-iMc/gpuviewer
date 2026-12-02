@@ -10,6 +10,7 @@ import logging
 import threading
 import time
 
+import pytest
 from gpuviewer_daemon import storage as st
 from gpuviewer_daemon.storage import Storage
 
@@ -67,7 +68,7 @@ def test_prune_is_batched_and_exact(tmp_path, monkeypatch):
     monkeypatch.setattr(st, "_PRUNE_BATCH", 7)
     s = Storage(tmp_path / "t.db")
     try:
-        _fill(s, "a", [NOW - 60 * 3600 - i for i in range(50)])      # 50 行过期
+        _fill(s, "a", [NOW - 48 * 3600 - 1 - i for i in range(50)])      # 50 行过期
         _fill(s, "a", [NOW - 3600 + i for i in range(5)])            # 5 行保留
         yields = []
         monkeypatch.setattr(s, "_yield_between_batches", lambda: yields.append(1))
@@ -86,7 +87,7 @@ def test_prune_stops_when_more_than_one_batch_remains(tmp_path, monkeypatch):
     monkeypatch.setattr(st, "_PRUNE_YIELD_S", 0)
     s = Storage(tmp_path / "t.db")
     try:
-        _fill(s, "a", [NOW - 60 * 3600 - i for i in range(20)])      # 恰 2 批
+        _fill(s, "a", [NOW - 48 * 3600 - 1 - i for i in range(20)])      # 恰 2 批
         s.aggregate_and_prune(NOW)
         assert s._db.execute("SELECT COUNT(*) FROM samples").fetchone()[0] == 0
     finally:
@@ -98,14 +99,19 @@ def test_sampling_writes_interleave_during_retention(tmp_path, monkeypatch):
     """保留任务执行期间，采样写入必须能插进去（行为验证，非看代码）。
 
     在"批间让步"处从另一个线程真实执行 write_snapshot：若任务仍整体持锁，
-    这次写入会一直阻塞到超时。"""
+    这次写入会一直阻塞到超时。数据紧贴 48h 清理线（窗口只有 40 秒），
+    让步次数少；前 12 次让步各真实写一条，其后只计数（每次起线程+落盘很慢）。"""
     monkeypatch.setattr(st, "_PRUNE_BATCH", 5)
     s = Storage(tmp_path / "t.db")
     try:
-        _fill(s, "a", [NOW - 60 * 3600 - i for i in range(40)])
+        _fill(s, "a", [NOW - 48 * 3600 - 1 - i for i in range(40)])
         done = []
+        attempts = []
 
         def write_during_yield():
+            attempts.append(1)
+            if len(attempts) > 12:
+                return
             result = {}
 
             def target():
@@ -119,10 +125,11 @@ def test_sampling_writes_interleave_during_retention(tmp_path, monkeypatch):
         monkeypatch.setattr(s, "_yield_between_batches", write_during_yield)
         t0 = time.monotonic()
         s.aggregate_and_prune(NOW)
-        assert done and all(done), "任务执行期间采样写入被阻塞超过 3s（仍在整体持锁）"
+        assert len(done) == 12 and all(done), "任务执行期间采样写入被阻塞超过 3s（仍在整体持锁）"
         # 让步期间写入的是新数据（ts=NOW），不被清理
         assert s._db.execute("SELECT COUNT(*) FROM samples WHERE ts = ?",
-                             (NOW,)).fetchone()[0] == len(done)
+                             (NOW,)).fetchone()[0] == 12
+        assert len(attempts) >= 12                        # 任务全程确有多次让步
         assert time.monotonic() - t0 < 5
     finally:
         s.close()
@@ -132,7 +139,7 @@ def test_retention_takes_lock_per_statement_not_once(tmp_path):
     """结构兜底：任务过程中锁被多次获取（每条语句一次），而不是从头到尾一次。"""
     s = Storage(tmp_path / "t.db")
     try:
-        _fill(s, "a", [NOW - 60 * 3600 - i for i in range(3)])
+        _fill(s, "a", [NOW - 48 * 3600 - 1 - i for i in range(3)])
         real = s._lock
         acquisitions = []
 
@@ -152,10 +159,27 @@ def test_retention_takes_lock_per_statement_not_once(tmp_path):
         s.close()
 
 
+def test_empty_table_is_not_sliced_from_epoch_zero(tmp_path, monkeypatch):
+    """只有 samples 有数据、其余三张表为空时，空表必须直接跳过。
+
+    空表 MIN(ts) 为 NULL → 起点 0：若照常分片，会从 1970 年起逐片空转到今天
+    （数百万片、每片还让步一次）——线上表现为保留任务永远跑不完。"""
+    monkeypatch.setattr(st, "_PRUNE_YIELD_S", 0)
+    s = Storage(tmp_path / "t.db")
+    try:
+        _fill(s, "a", [NOW - 48 * 3600 - 1 - i for i in range(3)])
+        yields = []
+        monkeypatch.setattr(s, "_yield_between_batches", lambda: yields.append(1))
+        s.aggregate_and_prune(NOW)
+        assert len(yields) <= 8, "让步 %d 次——空表在从 1970 年起逐片空转" % len(yields)
+    finally:
+        s.close()
+
+
 def test_closing_stops_retention_before_touching_closed_db(tmp_path):
     """close() 之后任务在下一步骤前让路：不会对已关闭的连接执行语句。"""
     s = Storage(tmp_path / "t.db")
-    _fill(s, "a", [NOW - 60 * 3600 - i for i in range(3)])
+    _fill(s, "a", [NOW - 48 * 3600 - 1 - i for i in range(3)])
     s._closing = True
     s.aggregate_and_prune(NOW)                 # 不抛异常即通过
     s._closing = False
@@ -166,7 +190,7 @@ def test_retention_logs_duration(tmp_path, caplog):
     """任务此前零日志（导致排障时被误判排除）：现在记录开始与耗时。"""
     s = Storage(tmp_path / "t.db")
     try:
-        _fill(s, "a", [NOW - 60 * 3600 - i for i in range(3)])
+        _fill(s, "a", [NOW - 48 * 3600 - 1 - i for i in range(3)])
         with caplog.at_level(logging.INFO, logger="gpuviewer.retention"):
             s.aggregate_and_prune(NOW)
         msgs = [r.getMessage() for r in caplog.records]
@@ -181,7 +205,7 @@ def test_slow_retention_is_logged_as_warning(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(st, "_SLOW_JOB_S", 0.0)
     s = Storage(tmp_path / "t.db")
     try:
-        _fill(s, "a", [NOW - 60 * 3600])
+        _fill(s, "a", [NOW - 48 * 3600 - 1])
         with caplog.at_level(logging.INFO, logger="gpuviewer.retention"):
             s.aggregate_and_prune(NOW)
         done = [r for r in caplog.records if "保留任务完成" in r.getMessage()]
@@ -205,8 +229,10 @@ def test_aggregation_reads_only_the_recent_window(tmp_path):
         for raw_table, agg_table, tmpl in _AGG_SPECS:
             sql = tmpl.format(raw=raw_table, agg=agg_table, tsix=_ts_index(raw_table))
             assert "INDEXED BY %s" % _ts_index(raw_table) in sql
+            assert "ts >= ? AND ts < ?" in sql            # 首尾相接的半开区间，见 _aggregate_window
             select = sql.split("INSERT INTO %s " % agg_table, 1)[1]
             plan = _plan(s, select, ("srv", NOW - 3600, NOW))
+            # 查询计划里 SQLite 把 >= 也写成 ts>?（只表示范围），故区间形态在 SQL 文本上断言
             assert _ts_index(raw_table) in plan and "ts>?" in plan, "%s: %s" % (raw_table, plan)
     finally:
         s.close()
@@ -238,3 +264,106 @@ def test_retention_loop_survives_a_failing_run(tmp_path, caplog):
     assert Boom.calls == 2
     failed = [r for r in caplog.records if "保留任务失败" in r.getMessage()]
     assert len(failed) == 2 and failed[0].exc_info is not None
+
+
+# ---------------------------------------------------------------- 聚合分片
+def test_next_slice_end_is_minute_aligned_and_bounded():
+    """片界落在分钟边界（聚合按分钟分桶，片界不能切开一个桶）；长度不足一个片长；
+    不超过窗口终点；始终向前推进。"""
+    from gpuviewer_daemon.storage import _AGG_SLICE_MIN, _next_slice_end
+
+    far = 10 ** 12
+    assert _next_slice_end(0.0, far) == _AGG_SLICE_MIN * 60
+    assert _next_slice_end(300.0, far) == 300.0 + _AGG_SLICE_MIN * 60
+    assert _next_slice_end(299.5, far) == 540.0                # 不足一个片长，但对齐到分钟
+    assert _next_slice_end(100.0, 250.0) == 250.0               # 末片止于窗口终点
+    t = 1234.567
+    for _ in range(50):
+        end = _next_slice_end(t, far)
+        assert t < end <= t + _AGG_SLICE_MIN * 60
+        assert end % 60 == 0                                   # 非末片必为整分钟
+        t = end
+
+
+def _fill_minutes(s, start, minutes, step=10, value=50.0):
+    """在 start 起连续 minutes 分钟内，每 step 秒写一行（server 固定 "a"）。"""
+    ts = start
+    end = start + minutes * 60
+    while ts < end:
+        snap = _snap(ts)
+        snap["cpu"]["utilization_total"] = value
+        s.write_snapshot("a", snap, {})
+        ts += step
+
+
+def _agg_minutes(s):
+    return s._db.execute(
+        "SELECT CAST(ts/60 AS INTEGER), COUNT(*), AVG(cpu_total) FROM samples_agg "
+        "WHERE server_id='a' GROUP BY 1 ORDER BY 1").fetchall()
+
+
+def test_multi_slice_aggregation_matches_whole_window(tmp_path, monkeypatch):
+    """跨多片的窗口：每个分钟桶恰好一行聚合、均值正确——与整段一条语句等价。"""
+    monkeypatch.setattr(st, "_PRUNE_YIELD_S", 0)
+    s = Storage(tmp_path / "t.db")
+    try:
+        start = int(NOW - 48 * 3600) // 60 * 60 - 13 * 60   # 清理线前的 13 分钟，对齐到分钟
+        _fill_minutes(s, start, 13)                        # 13 分钟：至少跨 3 片
+        yields = []
+        monkeypatch.setattr(s, "_yield_between_batches", lambda: yields.append(1))
+        s.aggregate_and_prune(NOW)
+        rows = _agg_minutes(s)
+        assert [r[0] for r in rows] == [start // 60 + i for i in range(13)]
+        assert all(r[1] == 1 for r in rows), "同一分钟出现了重复聚合行"
+        assert all(r[2] == pytest.approx(50.0) for r in rows)
+        assert len(yields) >= 6                          # samples 跨 3 片 → 2 次片间让步；4 张表各 1 次表间让步
+    finally:
+        s.close()
+
+
+def test_interrupted_aggregation_resumes_without_duplicates(tmp_path, monkeypatch):
+    """聚合做到一半被中断（关闭/异常退出）：已完成部分的水位线已推进，
+    下次从断点继续——不重复、不遗漏。"""
+    monkeypatch.setattr(st, "_PRUNE_YIELD_S", 0)
+    s = Storage(tmp_path / "t.db")
+    try:
+        start = int(NOW - 48 * 3600) // 60 * 60 - 13 * 60
+        _fill_minutes(s, start, 13)
+
+        def stop_after_first_slice():
+            s._closing = True                              # 第一片做完后"中断"
+        monkeypatch.setattr(s, "_yield_between_batches", stop_after_first_slice)
+        s.aggregate_and_prune(NOW)
+        done = [r[0] for r in _agg_minutes(s)]
+        assert 0 < len(done) < 13, "应在第一片后停下（实际聚合了 %d 分钟）" % len(done)
+        # 水位线 = 已完成那一片的结束时刻（整分钟），而不是窗口终点
+        wm = s._watermark("agg_wm_samples:a")
+        assert wm % 60 == 0 and wm == done[-1] * 60 + 60
+
+        s._closing = False                                  # 恢复后接着做
+        monkeypatch.setattr(s, "_yield_between_batches", lambda: None)
+        s.aggregate_and_prune(NOW)
+        rows = _agg_minutes(s)
+        assert [r[0] for r in rows] == [start // 60 + i for i in range(13)]
+        assert all(r[1] == 1 for r in rows), "续跑后出现了重复聚合行"
+    finally:
+        s.close()
+
+
+def test_rows_exactly_on_slice_boundary_are_aggregated_once(tmp_path, monkeypatch):
+    """片界是整分钟；恰好落在片界上的原始行必须被聚合，且只聚合一次。
+
+    对照：片界若写成开区间 (t, end)，这类行前后两片都不算——静默丢失。
+    聚合表没有唯一键，区间若重叠则会出重复行。"""
+    monkeypatch.setattr(st, "_PRUNE_YIELD_S", 0)
+    s = Storage(tmp_path / "t.db")
+    try:
+        start = int(NOW - 48 * 3600) // 60 * 60 - 13 * 60
+        _fill(s, "a", [start + k * 60 for k in range(13)])      # 含两个 5 分钟片界上的行
+        s.aggregate_and_prune(NOW)
+        rows = _agg_minutes(s)
+        assert [r[0] for r in rows] == [start // 60 + k for k in range(13)]
+        s.aggregate_and_prune(NOW)                              # 再跑一轮：不重复
+        assert [r[0] for r in _agg_minutes(s)] == [start // 60 + k for k in range(13)]
+    finally:
+        s.close()
