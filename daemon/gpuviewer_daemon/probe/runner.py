@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import json
+import logging
 import os
 import signal
 import sys
@@ -25,6 +26,9 @@ def _remote_cmd(top_n: int, want_pmon: bool = True) -> str:
 
 class ProbeError(Exception):
     pass
+
+
+log = logging.getLogger("gpuviewer.monitor")
 
 
 def _decode(stdout: str) -> dict:
@@ -116,10 +120,12 @@ class LocalRunner:
 class SshRunner:
     CONNECT_TIMEOUT = 12.0                    # 建连超时：原先无保护，对端失联可无限期挂起
 
-    def __init__(self, entry, accept_host_keys: bool = True, top_n: int = 10):
+    def __init__(self, entry, accept_host_keys: bool = True, top_n: int = 10,
+                 known_hosts: str | None = None):
         self._entry = entry
         self._accept = accept_host_keys
         self._top_n = top_n
+        self._known_hosts = known_hosts       # 应用自己的 known_hosts（TOFU）；None → 旧行为
         self._conn = None
         self._lock = asyncio.Lock()
         self.pmon = _PmonGate()
@@ -130,9 +136,14 @@ class SshRunner:
             e = self._entry
             kwargs = dict(host=e.host, port=e.port or 22, username=e.user,
                           login_timeout=self.CONNECT_TIMEOUT)
+            kh = Path(self._known_hosts) if self._known_hosts else None
             if self._accept:
-                # 已知取舍：无条件接受任意主机密钥（非 TOFU），仅建议内网受控环境使用
-                kwargs["known_hosts"] = None
+                if kh is not None and kh.exists():
+                    # 首次之后：严格校验本应用记录的密钥——对端密钥变化（冒充/重装）即拒绝，
+                    # 密码不再发给任意应答该 IP 的主机
+                    kwargs["known_hosts"] = [str(kh)]
+                else:
+                    kwargs["known_hosts"] = None  # 首次连接：接受，成功后记录（见 _record_host_key）
             # accept=False 时省略 known_hosts → asyncssh 默认 ~/.ssh/known_hosts 严格校验
             if e.auth == "key" and e.key_path:
                 kwargs["client_keys"] = e.key_path
@@ -142,9 +153,37 @@ class SshRunner:
             # 下解析含 UTF-8 注释的 config 会 UnicodeDecodeError（连接即炸）
             kwargs["config"] = []
             # login_timeout 只管认证阶段；TCP 连接与密钥交换另由 wait_for 兜底
-            self._conn = await asyncio.wait_for(asyncssh.connect(**kwargs),
-                                                self.CONNECT_TIMEOUT)
+            try:
+                conn = await asyncio.wait_for(asyncssh.connect(**kwargs), self.CONNECT_TIMEOUT)
+            except asyncssh.HostKeyNotVerifiable as e:
+                raise ProbeError("主机密钥与首次记录的不一致（%s）；服务器重装后请删除 %s 中该主机的行"
+                                 % (e, kh)) from None
+            if kh is not None and not kh.exists():
+                self._record_host_key(conn, e, kh)
+            self._conn = conn
         return self._conn
+
+    @staticmethod
+    def _record_host_key(conn, entry, kh: Path) -> None:
+        """TOFU：把首次连接拿到的主机公钥追加到 known_hosts，之后严格校验。
+
+        记录失败只记日志：首次连接仍可用，下次再试。"""
+        try:
+            key = conn.get_server_host_key()
+            if key is None:                    # GSS 密钥交换时为 None
+                return
+            port = entry.port or 22
+            label = entry.host if port == 22 else "[%s]:%d" % (entry.host, port)
+            line = "%s %s" % (label, key.export_public_key("openssh").decode().strip())
+            kh.parent.mkdir(parents=True, exist_ok=True)
+            existing = kh.read_text(encoding="utf-8") if kh.exists() else ""
+            if line not in existing:
+                fd = os.open(str(kh), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+                log.info("[%s] 首次连接，已记录主机密钥 → %s", entry.name, kh)
+        except Exception:                      # noqa: BLE001
+            log.warning("[%s] 记录主机密钥失败：%s", entry.name, kh, exc_info=True)
 
     async def run(self, timeout: float = 10.0) -> dict:
         async with self._lock:
@@ -179,6 +218,6 @@ class SshRunner:
 
 
 def make_runner(entry, accept_host_keys: bool = True,
-                top_n: int = 10) -> LocalRunner | SshRunner:
+                top_n: int = 10, known_hosts: str | None = None) -> LocalRunner | SshRunner:
     return (LocalRunner(top_n=top_n) if entry.transport == "local"
-            else SshRunner(entry, accept_host_keys, top_n=top_n))
+            else SshRunner(entry, accept_host_keys, top_n=top_n, known_hosts=known_hosts))

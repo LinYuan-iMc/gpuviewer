@@ -43,14 +43,30 @@ async def test_poll_success_online(storage, make_snapshot):
 
 
 async def test_poll_failure_offline_keeps_last(storage, make_snapshot):
-    m = ServerMonitor(entry(), storage,
-                      runner=FakeRunner([make_snapshot(), RuntimeError("ssh down")]))
-    await m.poll_once()
+    """从未成功过的监控（刚添加、凭据错）：第一次失败就离线，并保留空快照。"""
+    m = ServerMonitor(entry(), storage, runner=FakeRunner([RuntimeError("ssh down")]))
     assert await m.poll_once() is False
     assert m.state()["status"] == "offline"
     assert "ssh down" in m.state()["last_error"]
-    assert m.state()["snapshot"] is not None          # 保留最后成功快照
-    assert m.state()["last_success_ts"] == pytest.approx(make_snapshot()["ts"])
+
+
+async def test_offline_requires_three_consecutive_failures(storage, make_snapshot):
+    """连续 3 次失败才标记离线：单次慢探针 / SSH 抖动原先立刻翻 offline，客户端横幅
+    随之闪现十几秒（线上 L40 每小时数次）。失败原因仍写进 last_error，成功即清零计数。"""
+    ok = make_snapshot()
+    m = ServerMonitor(entry(), storage, runner=FakeRunner([
+        ok, RuntimeError("blip 1"), ok, RuntimeError("a"), RuntimeError("b"), RuntimeError("c")]))
+    await m.poll_once()
+    assert m.state()["status"] == "online"
+    await m.poll_once()
+    assert m.state()["status"] == "online", "单次失败就标记了离线"
+    assert "blip 1" in m.state()["last_error"]
+    await m.poll_once()
+    assert m.state()["status"] == "online" and m._fails == 0
+    for expected in ("online", "online", "offline"):
+        await m.poll_once()
+        assert m.state()["status"] == expected
+    assert m.state()["snapshot"] is not None          # 离线期间仍保留最后成功快照
 
 
 async def test_degraded_on_probe_errors(storage, make_snapshot):

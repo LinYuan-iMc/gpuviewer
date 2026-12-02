@@ -16,6 +16,9 @@ _PROBE_EMA_ALPHA = 0.2
 _SLOW_RATIO = 0.9
 # 状态变化日志的限流窗口（秒）：拥挤机器上探针快慢反复横跳时不刷屏
 _STATE_LOG_INTERVAL = 60.0
+# 连续失败这么多次才标记离线：单次慢探针或 SSH 抖动原先立刻翻 offline，客户端横幅
+# 随之闪现十几秒（线上 L40 每小时数次）；真正宕机只晚 2 个探针周期才显示离线
+_OFFLINE_AFTER = 3
 
 
 def _net_rates(prev_snap: dict | None, snap: dict) -> dict[str, tuple[float, float]]:
@@ -32,6 +35,12 @@ def _net_rates(prev_snap: dict | None, snap: dict) -> dict[str, tuple[float, flo
             out[i["name"]] = (max(0.0, (i["rx_bytes"] - prx) / dt),
                               max(0.0, (i["tx_bytes"] - ptx) / dt))
     return out
+
+
+def _conn_params(entry) -> tuple:
+    """决定"要不要换连接"的字段；显示名/启用状态变化不需要重连。"""
+    return (entry.transport, entry.host, entry.port, entry.user, entry.auth,
+            entry.password, entry.key_path)
 
 
 class ServerMonitor:
@@ -58,6 +67,7 @@ class ServerMonitor:
         self._slow = False
         self._last_state_log = 0.0
         self._last_offline_log = 0.0
+        self._fails = 0                              # 连续采集失败次数（成功即清零）
 
     def state(self) -> dict:
         return {"id": self.entry.id, "name": self.entry.name,
@@ -95,15 +105,24 @@ class ServerMonitor:
         try:
             snap = await self.runner.run(timeout=self.timeout_s)
         except Exception as e:     # ProbeError/asyncio.TimeoutError 均为其子集
-            self._status = "offline"
+            self._fails += 1
             self._last_error = str(e)
-            now = time.time()
-            # 由在线转离线时记一条（限流）：原先 daemon 日志对采集故障零痕迹
-            if now - self._last_offline_log >= _STATE_LOG_INTERVAL:
-                self._last_offline_log = now
-                log.warning("[%s] 采集失败，标记离线：%s", self.entry.name, e)
+            # 连续 _OFFLINE_AFTER 次失败才翻离线；从未成功过的（刚添加、凭据错）直接离线
+            if self._fails >= _OFFLINE_AFTER or self._last_ok_ts is None:
+                was_offline = self._status == "offline"
+                self._status = "offline"
+                now = time.time()
+                # 由在线转离线时记一条（限流）：原先 daemon 日志对采集故障零痕迹
+                if not was_offline or now - self._last_offline_log >= _STATE_LOG_INTERVAL:
+                    self._last_offline_log = now
+                    log.warning("[%s] 连续 %d 次采集失败，标记离线：%s",
+                                self.entry.name, self._fails, e)
+            else:
+                log.info("[%s] 采集失败（%d/%d，尚未标记离线）：%s",
+                         self.entry.name, self._fails, _OFFLINE_AFTER, e)
             return False
         probe_elapsed = time.monotonic() - t0
+        self._fails = 0
         self._note_probe_time(probe_elapsed, time.time())
         note = getattr(self.runner, "pmon", None)
         if note is not None:
@@ -121,6 +140,7 @@ class ServerMonitor:
             await asyncio.to_thread(self.storage.write_snapshot,
                                     self.entry.id, snap, rates)
         except Exception as e:                          # noqa: BLE001
+            self._fails = _OFFLINE_AFTER              # 写库失败影响所有数据，不等滞回直接离线
             self._status = "offline"
             self._last_error = "storage: %s" % e
             return False
@@ -138,8 +158,10 @@ class ServerMonitor:
             fails = 0 if ok else fails + 1
             # 截止时间制：周期=间隔——探针耗时从睡眠中扣除（超时则背靠背采集），
             # 否则"跑完再睡满 N 秒"会让实际节奏 = N+探针时长，永远达不到设定值。
+            # 失败后第一次只等 1s 就重试（SSH 抖动/慢探针通常下一次就好），之后指数退避。
             delay = (max(0.05, self.interval_s - elapsed) if ok else
-                     min(60.0, self.backoff_base * (2 ** min(fails - 1, 10))))
+                     min(60.0, 1.0 if fails == 1 else
+                         self.backoff_base * (2 ** min(fails - 2, 10))))
             try:
                 await asyncio.wait_for(self._sleep_event().wait(), delay)
             except asyncio.TimeoutError:
@@ -170,11 +192,15 @@ class Scheduler:
         for i, e in enumerate(entries):
             self._spawn(e, stagger=i * self._daemon.config.daemon.interval_s / n)
 
+    def _make_runner(self, entry: ServerEntry):
+        return make_runner(entry,
+                           accept_host_keys=self._daemon.config.daemon.accept_host_keys,
+                           top_n=self._daemon.config.daemon.top_n,
+                           known_hosts=getattr(self._daemon, "known_hosts_path", None))
+
     def _spawn(self, entry: ServerEntry, stagger: float = 0.0):
         # 同步注册 monitor（add_server 后立即对 snapshot_payload 可见），任务体仅做错峰+循环
-        runner = make_runner(entry,
-                             accept_host_keys=self._daemon.config.daemon.accept_host_keys,
-                             top_n=self._daemon.config.daemon.top_n)
+        runner = self._make_runner(entry)
         m = ServerMonitor(entry, self._daemon.storage, runner=runner,
                           interval_s=self._daemon.config.daemon.interval_s,
                           timeout_s=self._daemon.config.daemon.probe_timeout_s,
@@ -189,7 +215,23 @@ class Scheduler:
         self._tasks[entry.id] = asyncio.create_task(_run())
 
     def add_server(self, entry: ServerEntry):
-        self._spawn(entry)
+        if entry.enabled:                       # 与 start() 一致：禁用的条目不起任务
+            self._spawn(entry)
+
+    async def replace_server(self, entry: ServerEntry):
+        """就地替换配置：保留监控任务的状态与最后快照。原先 remove+add 会让状态闪一下
+        离线、重连 SSH（最长 12s）、丢网络速率基线——改个显示名也如此。"""
+        m = self.monitors.get(entry.id)
+        if m is None:
+            self.add_server(entry)
+            return
+        if not entry.enabled:
+            self.remove_server(entry.id)
+            return
+        old, m.entry = m.entry, entry
+        if _conn_params(old) != _conn_params(entry):
+            old_runner, m.runner = m.runner, self._make_runner(entry)
+            await old_runner.close()            # 在途的那次探针会失败一次，滞回会吸收
 
     def remove_server(self, server_id: str):
         m = self.monitors.pop(server_id, None)

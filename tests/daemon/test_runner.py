@@ -149,3 +149,34 @@ async def test_local_runner_real_end_to_end_top_n():
     assert "ts" in out and "top_cpu" in out and "top_mem" in out
     if sys.platform != "win32":
         assert len(out["top_cpu"]) <= 3 and len(out["top_mem"]) <= 3
+
+
+@pytest.mark.asyncio
+async def test_ssh_runner_tofu_known_hosts(tmp_path, monkeypatch):
+    """首次连接接受对方公钥并记录到应用自己的 known_hosts；之后严格按记录校验——
+    不再每次把密码发给任意应答该 IP 的主机（原 known_hosts=None）。"""
+    import asyncssh as real
+
+    captured = []
+    kh = tmp_path / "known_hosts"
+
+    class FakeConn:
+        def get_server_host_key(self):
+            return real.generate_private_key("ssh-ed25519").convert_to_public()
+
+    fake = ModuleType("asyncssh")
+
+    async def fake_connect(**kwargs):
+        captured.append(kwargs)
+        return FakeConn()
+
+    fake.connect = fake_connect
+    monkeypatch.setitem(sys.modules, "asyncssh", fake)
+    e = _ssh_entry()
+    e.name = "h1"
+    await runner.SshRunner(e, accept_host_keys=True, known_hosts=str(kh))._ensure_conn()
+    assert captured[-1]["known_hosts"] is None                 # 首次：接受
+    text = kh.read_text(encoding="utf-8")
+    assert text.startswith("h1 ssh-ed25519 ") and text.count("\n") == 1
+    await runner.SshRunner(e, accept_host_keys=True, known_hosts=str(kh))._ensure_conn()
+    assert captured[-1]["known_hosts"] == [str(kh)]            # 之后：严格校验

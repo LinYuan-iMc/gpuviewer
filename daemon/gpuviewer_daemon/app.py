@@ -26,6 +26,8 @@ class Daemon:
         if not db_path.is_absolute():
             db_path = self.config_path.parent / db_path
         self.storage = Storage(db_path)
+        # SSH 被监控机的主机密钥记录（TOFU）：与数据库同目录，首次连接记录、之后严格校验
+        self.known_hosts_path = str(db_path.parent / "known_hosts")
         self.scheduler = Scheduler(self)
         await self.scheduler.start()
         self._retention_task = asyncio.create_task(self._retention_loop())
@@ -82,8 +84,7 @@ class Daemon:
         new = [entry if s.id == entry.id else s for s in self.config.servers]
         save_config(self.config_path, self.config, servers=new)
         self.config.servers = new
-        self.scheduler.remove_server(entry.id)
-        self.scheduler.add_server(entry)
+        await self.scheduler.replace_server(entry)
 
     async def remove_server(self, server_id: str):
         new = [s for s in self.config.servers if s.id != server_id]

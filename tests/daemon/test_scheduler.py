@@ -168,3 +168,52 @@ async def test_deadline_scheduling():
     # 旧逻辑：周期 0.5s → 1.0s 内仅 2 轮；新逻辑：周期 0.3s → 3 轮。
     # 用轮次计时刻度太脆，改用宽上界：3 轮×0.3s=0.9s，若仍是旧逻辑会 >1.2s
     assert elapsed < 1.35, "调度未按截止时间制运转（疑似退化为 interval+探针串行叠加）"
+
+
+async def test_update_server_in_place_keeps_state(tmp_path, monkeypatch, make_snapshot):
+    """改显示名不重建监控：状态不闪离线、最后快照保留、runner 不换；
+    只有连接参数变了才换 runner（换时也保留 monitor 与状态）。禁用的条目不起任务。"""
+    cfg_path = write_cfg(tmp_path)
+    import gpuviewer_daemon.scheduler as sched_mod
+
+    made = []
+
+    class FakeRunner:
+        def __init__(self):
+            self.snap = make_snapshot()
+            self.closed = False
+            made.append(self)
+
+        async def run(self, timeout=10.0):
+            return self.snap
+
+        async def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(sched_mod, "make_runner", lambda e, **kw: FakeRunner())
+    d = Daemon(cfg_path)
+    await d.start()
+    await asyncio.sleep(0.3)
+    m0 = d.scheduler.monitors["l40"]
+    r0 = m0.runner
+    assert m0.state()["status"] == "online"
+    e = next(s for s in d.config.servers if s.id == "l40")
+
+    renamed = ServerEntry(**{**e.model_dump(), "name": "L40-renamed"})
+    await d.update_server(renamed)
+    assert d.scheduler.monitors["l40"] is m0 and m0.runner is r0 and not r0.closed
+    assert m0.state()["status"] == "online" and m0.state()["name"] == "L40-renamed"
+
+    moved = ServerEntry(**{**e.model_dump(), "name": "L40-renamed", "transport": "ssh",
+                           "host": "10.0.0.9", "user": "u", "password": "p"})
+    await d.update_server(moved)
+    assert d.scheduler.monitors["l40"] is m0 and m0.runner is not r0 and r0.closed
+    assert m0.state()["status"] == "online"            # 不闪离线
+
+    await d.add_server(ServerEntry(id="off1", name="Off", enabled=False))
+    assert "off1" not in d.scheduler.monitors          # 禁用：不起任务（与启动时一致）
+    await d.update_server(ServerEntry(id="off1", name="Off", enabled=True))
+    assert "off1" in d.scheduler.monitors              # 启用后立即起任务
+    await d.update_server(ServerEntry(id="off1", name="Off", enabled=False))
+    assert "off1" not in d.scheduler.monitors
+    await d.stop()

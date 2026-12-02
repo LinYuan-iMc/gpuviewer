@@ -7,6 +7,7 @@
 "上次结束 + 60 分钟"。
 """
 import logging
+import sqlite3
 import threading
 import time
 
@@ -68,7 +69,7 @@ def test_prune_is_batched_and_exact(tmp_path, monkeypatch):
     monkeypatch.setattr(st, "_PRUNE_BATCH", 7)
     s = Storage(tmp_path / "t.db")
     try:
-        _fill(s, "a", [NOW - 48 * 3600 - 1 - i for i in range(50)])      # 50 行过期
+        _fill(s, "a", [NOW - 48 * 3600 - 60 - i for i in range(50)])      # 50 行过期
         _fill(s, "a", [NOW - 3600 + i for i in range(5)])            # 5 行保留
         yields = []
         monkeypatch.setattr(s, "_yield_between_batches", lambda: yields.append(1))
@@ -87,7 +88,7 @@ def test_prune_stops_when_more_than_one_batch_remains(tmp_path, monkeypatch):
     monkeypatch.setattr(st, "_PRUNE_YIELD_S", 0)
     s = Storage(tmp_path / "t.db")
     try:
-        _fill(s, "a", [NOW - 48 * 3600 - 1 - i for i in range(20)])      # 恰 2 批
+        _fill(s, "a", [NOW - 48 * 3600 - 60 - i for i in range(20)])      # 恰 2 批
         s.aggregate_and_prune(NOW)
         assert s._db.execute("SELECT COUNT(*) FROM samples").fetchone()[0] == 0
     finally:
@@ -104,7 +105,7 @@ def test_sampling_writes_interleave_during_retention(tmp_path, monkeypatch):
     monkeypatch.setattr(st, "_PRUNE_BATCH", 5)
     s = Storage(tmp_path / "t.db")
     try:
-        _fill(s, "a", [NOW - 48 * 3600 - 1 - i for i in range(40)])
+        _fill(s, "a", [NOW - 48 * 3600 - 60 - i for i in range(40)])
         done = []
         attempts = []
 
@@ -139,7 +140,7 @@ def test_retention_takes_lock_per_statement_not_once(tmp_path):
     """结构兜底：任务过程中锁被多次获取（每条语句一次），而不是从头到尾一次。"""
     s = Storage(tmp_path / "t.db")
     try:
-        _fill(s, "a", [NOW - 48 * 3600 - 1 - i for i in range(3)])
+        _fill(s, "a", [NOW - 48 * 3600 - 60 - i for i in range(3)])
         real = s._lock
         acquisitions = []
 
@@ -167,7 +168,7 @@ def test_empty_table_is_not_sliced_from_epoch_zero(tmp_path, monkeypatch):
     monkeypatch.setattr(st, "_PRUNE_YIELD_S", 0)
     s = Storage(tmp_path / "t.db")
     try:
-        _fill(s, "a", [NOW - 48 * 3600 - 1 - i for i in range(3)])
+        _fill(s, "a", [NOW - 48 * 3600 - 60 - i for i in range(3)])
         yields = []
         monkeypatch.setattr(s, "_yield_between_batches", lambda: yields.append(1))
         s.aggregate_and_prune(NOW)
@@ -179,7 +180,7 @@ def test_empty_table_is_not_sliced_from_epoch_zero(tmp_path, monkeypatch):
 def test_closing_stops_retention_before_touching_closed_db(tmp_path):
     """close() 之后任务在下一步骤前让路：不会对已关闭的连接执行语句。"""
     s = Storage(tmp_path / "t.db")
-    _fill(s, "a", [NOW - 48 * 3600 - 1 - i for i in range(3)])
+    _fill(s, "a", [NOW - 48 * 3600 - 60 - i for i in range(3)])
     s._closing = True
     s.aggregate_and_prune(NOW)                 # 不抛异常即通过
     s._closing = False
@@ -190,7 +191,7 @@ def test_retention_logs_duration(tmp_path, caplog):
     """任务此前零日志（导致排障时被误判排除）：现在记录开始与耗时。"""
     s = Storage(tmp_path / "t.db")
     try:
-        _fill(s, "a", [NOW - 48 * 3600 - 1 - i for i in range(3)])
+        _fill(s, "a", [NOW - 48 * 3600 - 60 - i for i in range(3)])
         with caplog.at_level(logging.INFO, logger="gpuviewer.retention"):
             s.aggregate_and_prune(NOW)
         msgs = [r.getMessage() for r in caplog.records]
@@ -205,7 +206,7 @@ def test_slow_retention_is_logged_as_warning(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(st, "_SLOW_JOB_S", 0.0)
     s = Storage(tmp_path / "t.db")
     try:
-        _fill(s, "a", [NOW - 48 * 3600 - 1])
+        _fill(s, "a", [NOW - 48 * 3600 - 60])
         with caplog.at_level(logging.INFO, logger="gpuviewer.retention"):
             s.aggregate_and_prune(NOW)
         done = [r for r in caplog.records if "保留任务完成" in r.getMessage()]
@@ -365,5 +366,38 @@ def test_rows_exactly_on_slice_boundary_are_aggregated_once(tmp_path, monkeypatc
         assert [r[0] for r in rows] == [start // 60 + k for k in range(13)]
         s.aggregate_and_prune(NOW)                              # 再跑一轮：不重复
         assert [r[0] for r in _agg_minutes(s)] == [start // 60 + k for k in range(13)]
+    finally:
+        s.close()
+
+
+def test_fractional_cutoff_does_not_duplicate_boundary_minute(tmp_path, monkeypatch):
+    """now 不落在整分钟上（线上必然如此）：清理线所在的那一分钟不能被两轮各聚合一次。
+    对照：cutoff 不对齐时，本轮聚合 cutoff 之前的部分、下一轮聚合之后的部分 → 2 行。"""
+    monkeypatch.setattr(st, "_PRUNE_YIELD_S", 0)
+    s = Storage(tmp_path / "t.db")
+    try:
+        NOWF = 2_000_000.7                         # 小数秒
+        C = NOWF - 48 * 3600
+        _fill(s, "a", [C - 5, C + 5])              # 同一分钟、分别位于清理线两侧
+        s.aggregate_and_prune(NOWF)
+        s.aggregate_and_prune(NOWF + 3600)
+        minute = int(C // 60) * 60
+        n = s._db.execute("SELECT COUNT(*) FROM samples_agg WHERE ts = ?", (minute,)).fetchone()[0]
+        assert n == 1, "清理线所在分钟出现 %d 条聚合行（应为 1）" % n
+    finally:
+        s.close()
+
+
+def test_failed_write_rolls_back(tmp_path):
+    """写入中途失败不得留下悬挂事务——否则半份快照会被下一次写方的 commit 带进去。"""
+    s = Storage(tmp_path / "t.db")
+    try:
+        bad = _snap(1.0)
+        bad["gpus"] = [{"index": None}]            # gpu_index NOT NULL → IntegrityError
+        with pytest.raises(sqlite3.IntegrityError):
+            s.write_snapshot("a", bad, {})
+        assert not s._db.in_transaction
+        s.write_snapshot("b", _snap(2.0), {})       # 别的服务器正常写入
+        assert [r[0] for r in s._db.execute("SELECT server_id FROM samples")] == ["b"]
     finally:
         s.close()

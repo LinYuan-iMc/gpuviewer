@@ -1,4 +1,5 @@
 """SQLite(WAL) 时序存储：写入快照标量、历史桶聚合查询、保留策略。"""
+import contextlib
 import logging
 import sqlite3
 import threading
@@ -124,27 +125,34 @@ class Storage:
         ts = snap["ts"]
         cpu, mem = snap.get("cpu", {}), snap.get("memory", {})
         host = snap.get("host", {})
-        self._db.execute(
-            "INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (server_id, ts, cpu.get("utilization_total"), cpu.get("load1"),
-             cpu.get("load5"), cpu.get("load15"), mem.get("total"), mem.get("used"),
-             mem.get("available"), mem.get("swap_total"), mem.get("swap_used"),
-             host.get("uptime_s")))
-        for g in snap.get("gpus", []):
+        try:
             self._db.execute(
-                "INSERT INTO gpu_samples VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (server_id, ts, g.get("index"), g.get("utilization"),
-                 g.get("mem_utilization"), g.get("mem_used"), g.get("mem_total"),
-                 g.get("temperature"), g.get("power_draw"), g.get("power_limit"),
-                 g.get("fan_speed")))
-        for iface, (rx, tx) in net_rates.items():
-            self._db.execute("INSERT INTO net_samples VALUES (?,?,?,?,?)",
-                             (server_id, ts, iface, rx, tx))
-        for d in snap.get("disks", []):
-            self._db.execute("INSERT INTO disk_samples VALUES (?,?,?,?,?,?,?)",
-                             (server_id, ts, d.get("mount"), d.get("used"),
-                              d.get("total"), d.get("avail"), d.get("pct")))
-        self._db.commit()
+                "INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (server_id, ts, cpu.get("utilization_total"), cpu.get("load1"),
+                 cpu.get("load5"), cpu.get("load15"), mem.get("total"), mem.get("used"),
+                 mem.get("available"), mem.get("swap_total"), mem.get("swap_used"),
+                 host.get("uptime_s")))
+            for g in snap.get("gpus", []):
+                self._db.execute(
+                    "INSERT INTO gpu_samples VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (server_id, ts, g.get("index"), g.get("utilization"),
+                     g.get("mem_utilization"), g.get("mem_used"), g.get("mem_total"),
+                     g.get("temperature"), g.get("power_draw"), g.get("power_limit"),
+                     g.get("fan_speed")))
+            for iface, (rx, tx) in net_rates.items():
+                self._db.execute("INSERT INTO net_samples VALUES (?,?,?,?,?)",
+                                 (server_id, ts, iface, rx, tx))
+            for d in snap.get("disks", []):
+                self._db.execute("INSERT INTO disk_samples VALUES (?,?,?,?,?,?,?)",
+                                 (server_id, ts, d.get("mount"), d.get("used"),
+                                  d.get("total"), d.get("avail"), d.get("pct")))
+            self._db.commit()
+        except Exception:
+            # sqlite3 默认在第一条 INSERT 前隐式 BEGIN，异常不会自动回滚：悬挂的事务会
+            # 被下一次写方的 commit 一起提交——半份快照混进别的服务器的数据（已复现）。
+            with contextlib.suppress(Exception):
+                self._db.rollback()
+            raise
 
     # ---------- 查询 ----------
     def _route(self, key: str):
@@ -232,13 +240,18 @@ class Storage:
         deleted = 0
         while not self._closing:
             def _one_batch():
-                cur = self._db.execute(
-                    f"DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} "
-                    f"WHERE ts < ? LIMIT {int(_PRUNE_BATCH)})", (cutoff,))
-                n = cur.rowcount
-                if n:
-                    self._db.commit()
-                return n
+                try:
+                    cur = self._db.execute(
+                        f"DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} "
+                        f"WHERE ts < ? LIMIT {int(_PRUNE_BATCH)})", (cutoff,))
+                    n = cur.rowcount
+                    if n:
+                        self._db.commit()
+                    return n
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        self._db.rollback()
+                    raise
             n = self._with_lock(_one_batch)
             deleted += n
             if n < _PRUNE_BATCH:
@@ -261,7 +274,10 @@ class Storage:
         log.info("保留任务开始")
         self._with_lock(lambda: self._db.execute(
             "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, value REAL)"))
-        raw_cutoff = now - 48 * 3600
+        # 清理线对齐到整分钟：聚合按分钟分桶，若 cutoff 落在分钟中间，这一分钟会被
+        # 本轮（cutoff 之前的部分）和下一轮（cutoff 之后的部分）各聚合一次 → 重复行
+        # （每小时、每台、每表一条，已复现）。对齐后下一轮恰好从整分钟起。
+        raw_cutoff = (now - 48 * 3600) // 60 * 60
         agg_cutoff = now - 30 * 86400
         servers = self._server_ids()
         for raw_table, agg_table, tmpl in _AGG_SPECS:
@@ -316,9 +332,15 @@ class Storage:
             end = _next_slice_end(t, cutoff)
 
             def _one(sql=sql, srv=srv, t=t, end=end, wm_key=wm_key):
-                self._db.execute(sql, (srv, t, end))
-                self._db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)",
-                                 (wm_key, end))
+                try:
+                    self._db.execute(sql, (srv, t, end))
+                    self._db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)",
+                                     (wm_key, end))
+                except Exception:
+                    # 聚合行已写入但水位线没写上（如磁盘满）：回滚整片，下轮重做，不重复
+                    with contextlib.suppress(Exception):
+                        self._db.rollback()
+                    raise
 
             self._with_lock(_one)
             t = end
