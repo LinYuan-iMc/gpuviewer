@@ -117,6 +117,20 @@ class LocalRunner:
         pass
 
 
+def _host_label(entry) -> str:
+    port = entry.port or 22
+    return entry.host if port == 22 else "[%s]:%d" % (entry.host, port)
+
+
+def _host_known(kh: Path, label: str) -> bool:
+    """known_hosts 里是否已有这台主机的任意一条记录（OpenSSH 格式：`label key-type ...`）。"""
+    try:
+        return any(line.split(" ", 1)[0] == label
+                   for line in kh.read_text(encoding="utf-8").splitlines() if line.strip())
+    except OSError:
+        return False
+
+
 class SshRunner:
     CONNECT_TIMEOUT = 12.0                    # 建连超时：原先无保护，对端失联可无限期挂起
 
@@ -138,9 +152,10 @@ class SshRunner:
                           login_timeout=self.CONNECT_TIMEOUT)
             kh = Path(self._known_hosts) if self._known_hosts else None
             if self._accept:
-                if kh is not None and kh.exists():
-                    # 首次之后：严格校验本应用记录的密钥——对端密钥变化（冒充/重装）即拒绝，
-                    # 密码不再发给任意应答该 IP 的主机
+                # 按主机判断是否"首次"：文件里已有这台的密钥 → 严格校验；没有 → 接受并记录。
+                # （不能按"文件是否存在"判断：两台机器同时首次连接时，后一台会被前一台
+                # 刚写的文件拒绝，或者永远不被记录。）
+                if kh is not None and _host_known(kh, _host_label(e)):
                     kwargs["known_hosts"] = [str(kh)]
                 else:
                     kwargs["known_hosts"] = None  # 首次连接：接受，成功后记录（见 _record_host_key）
@@ -158,7 +173,7 @@ class SshRunner:
             except asyncssh.HostKeyNotVerifiable as e:
                 raise ProbeError("主机密钥与首次记录的不一致（%s）；服务器重装后请删除 %s 中该主机的行"
                                  % (e, kh)) from None
-            if kh is not None and not kh.exists():
+            if kh is not None and self._accept:
                 self._record_host_key(conn, e, kh)
             self._conn = conn
         return self._conn
@@ -172,12 +187,9 @@ class SshRunner:
             key = conn.get_server_host_key()
             if key is None:                    # GSS 密钥交换时为 None
                 return
-            port = entry.port or 22
-            label = entry.host if port == 22 else "[%s]:%d" % (entry.host, port)
-            line = "%s %s" % (label, key.export_public_key("openssh").decode().strip())
+            line = "%s %s" % (_host_label(entry), key.export_public_key("openssh").decode().strip())
             kh.parent.mkdir(parents=True, exist_ok=True)
-            existing = kh.read_text(encoding="utf-8") if kh.exists() else ""
-            if line not in existing:
+            if not _host_known(kh, _host_label(entry)):
                 fd = os.open(str(kh), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                 with os.fdopen(fd, "a", encoding="utf-8") as f:
                     f.write(line + "\n")

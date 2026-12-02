@@ -12,6 +12,17 @@ from pathlib import Path
 KNOWN_HOSTS = Path.home() / ".gpuviewer" / "known_hosts"
 
 
+def _host_known(kh: Path, label: str) -> bool:
+    """known_hosts 里是否已有这台主机的记录（OpenSSH 格式：`label key-type ...`）。
+    按"这台主机"而不是"文件是否存在"判断首次：向导先后连多台新机器时，第二台不能
+    因为文件里只有第一台的密钥就被拒绝。"""
+    try:
+        return any(line.split(" ", 1)[0] == label
+                   for line in kh.read_text(encoding="utf-8").splitlines() if line.strip())
+    except OSError:
+        return False
+
+
 class SshSession:
     SFTP_TIMEOUT = 60.0        # 单次 SFTP 操作上限——连接异常时必须报错而非永久挂死
 
@@ -29,8 +40,9 @@ class SshSession:
         if self._conn is None:
             import asyncssh
             kh = KNOWN_HOSTS
+            known = _host_known(kh, self._label())
             kwargs = dict(
-                known_hosts=[str(kh)] if kh.exists() else None,   # 首次之后严格校验
+                known_hosts=[str(kh)] if known else None,    # 这台已记录过 → 严格校验；否则首次：接受并记录
                 connect_timeout=self._connect_timeout,
                 # 不读 ~/.ssh/config：asyncssh 以系统默认编码打开它，中文
                 # Windows（GBK）下解析含 UTF-8 注释的 config 直接
@@ -38,18 +50,20 @@ class SshSession:
                 config=[])
             self._conn = await asyncssh.connect(self.host, port=self.port, username=self.user,
                                                 password=self.password, **kwargs)
-            if not kh.exists():
+            if not known:
                 self._record_host_key(self._conn)
         return self._conn
+
+    def _label(self) -> str:
+        return self.host if self.port == 22 else "[%s]:%d" % (self.host, self.port)
 
     def _record_host_key(self, conn) -> None:
         """TOFU：首次连接把对方主机公钥记下来，之后严格校验。记录失败不影响本次连接。"""
         try:
             key = conn.get_server_host_key()
-            if key is None:
+            if key is None or _host_known(KNOWN_HOSTS, self._label()):
                 return
-            label = self.host if self.port == 22 else "[%s]:%d" % (self.host, self.port)
-            line = "%s %s" % (label, key.export_public_key("openssh").decode().strip())
+            line = "%s %s" % (self._label(), key.export_public_key("openssh").decode().strip())
             KNOWN_HOSTS.parent.mkdir(parents=True, exist_ok=True)
             existing = KNOWN_HOSTS.read_text(encoding="utf-8") if KNOWN_HOSTS.exists() else ""
             if line not in existing:

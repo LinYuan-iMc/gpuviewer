@@ -40,3 +40,20 @@ def test_record_host_key_tofu(tmp_path, monkeypatch):
     assert text.startswith("h ssh-ed25519 ") and text.count("\n") == 1
     S.SshSession("h", port=2222)._record_host_key(C())
     assert "[h]:2222 ssh-ed25519" in (tmp_path / "known_hosts").read_text(encoding="utf-8")
+
+
+def test_second_host_is_still_trusted_on_first_use(tmp_path, monkeypatch):
+    """文件里只有第一台的密钥时，第二台首次连接仍要接受并记录（不能因文件已存在而拒绝）。"""
+    import asyncssh
+
+    monkeypatch.setattr(S, "KNOWN_HOSTS", tmp_path / "known_hosts")
+    key = asyncssh.generate_private_key("ssh-ed25519").convert_to_public()
+
+    class C:
+        def get_server_host_key(self):
+            return key
+
+    S.SshSession("h1")._record_host_key(C())
+    assert S._host_known(S.KNOWN_HOSTS, "h1") and not S._host_known(S.KNOWN_HOSTS, "h2")
+    S.SshSession("h2")._record_host_key(C())
+    assert S._host_known(S.KNOWN_HOSTS, "h2")

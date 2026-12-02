@@ -180,3 +180,9 @@ async def test_ssh_runner_tofu_known_hosts(tmp_path, monkeypatch):
     assert text.startswith("h1 ssh-ed25519 ") and text.count("\n") == 1
     await runner.SshRunner(e, accept_host_keys=True, known_hosts=str(kh))._ensure_conn()
     assert captured[-1]["known_hosts"] == [str(kh)]            # 之后：严格校验
+    # 另一台机器首次连接时文件已存在（只有 h1 的记录）：仍必须接受并记录，不能被拒绝
+    e2 = _ssh_entry()
+    e2.host = e2.name = "h2"
+    await runner.SshRunner(e2, accept_host_keys=True, known_hosts=str(kh))._ensure_conn()
+    assert captured[-1]["known_hosts"] is None
+    assert sum(1 for line in kh.read_text(encoding="utf-8").splitlines() if line.startswith("h2 ")) == 1
