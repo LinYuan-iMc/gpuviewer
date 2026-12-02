@@ -161,7 +161,10 @@ class _Anim:
         self._anim_target = float(target)
         self._anim_t0 = time.monotonic()
         self._anim.stop()
-        self._anim_tick()               # 立即出第一帧，否则首个步长内还显示旧值
+        # 首帧立即出且恰为起点值（不走按耗时插值：高精度时钟下那一瞬间的
+        # 微小耗时会算出 ~0.001 的非零值，Windows 粗时钟则恰好为 0，平台不一致）
+        self._disp = self._anim_from
+        self.update()
         self._anim.start()
 
     def _anim_tick(self):
