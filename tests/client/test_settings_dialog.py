@@ -39,10 +39,16 @@ def test_main_window_settings_button(qapp, monkeypatch, client_payload, make_set
     s.save()
     w = MainWindow(s)
     opened = []
+
+    class _Sig:
+        def connect(self, f):
+            pass
+
     monkeypatch.setattr(
         "gpuviewer_client.ui.main_window.SettingsDialog",
         lambda settings, parent=None: (opened.append(1), type("D", (), {
-            "exec": lambda self: 0})())[1])
+            "exec": lambda self: 0,
+            "check_update_requested": _Sig()})())[1])      # 主窗会连接「检查更新」请求信号
     w.show_settings()
     assert opened == [1]
     w.shutdown()
@@ -80,6 +86,8 @@ def test_settings_restart_waits_full_http_timeout(qapp, monkeypatch, make_settin
             return False
 
     class FakeDialog:
+        check_update_requested = _Sig()           # 主窗会连接「检查更新」请求信号
+
         def __init__(self, settings, parent=None):
             pass
 

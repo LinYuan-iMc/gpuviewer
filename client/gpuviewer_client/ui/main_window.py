@@ -5,9 +5,11 @@
 - 图标化最小化到托盘；关闭=退出
 """
 import ctypes
+import logging
 import sys
+import time
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtGui import QAction, QIcon
 from PySide6.QtWidgets import (
     QApplication,
@@ -24,7 +26,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from gpuviewer_client.api_client import Poller
+from gpuviewer_client import __version__, updater
+from gpuviewer_client.api_client import ApiCall, Poller
 from gpuviewer_client.ui import glass
 from gpuviewer_client.ui.detail_page import DetailPage
 from gpuviewer_client.ui.history_page import HistoryPage
@@ -33,8 +36,21 @@ from gpuviewer_client.ui.servers_dialog import ServersDialog
 from gpuviewer_client.ui.settings_dialog import SettingsDialog
 from gpuviewer_client.ui.theme import DARK_QSS, SURFACE
 from gpuviewer_client.ui.title_bar import TitleBar, make_app_icon
+from gpuviewer_client.ui.update_dialog import UpdateDialog
 from gpuviewer_client.ui.widgets import ElideTipFilter
 from gpuviewer_client.ui.wizard import SetupWizard
+
+
+def _update_summary(result: dict) -> str:
+    """更新检查结果的一行摘要（写日志用）。"""
+    latest = (result.get("latest") or {}).get("version", "?")
+    status = result.get("status")
+    if status == "update_available":
+        return "有新版本 v%s（当前 v%s）" % (latest, result.get("local", "?"))
+    if status == "newer_local":
+        return "本地为开发版 v%s（最新发布 v%s）" % (result.get("local", "?"), latest)
+    return "已是最新 v%s" % latest
+
 
 _TRAY_KEEPALIVE: list = []
 
@@ -78,9 +94,13 @@ class TrayController:
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, settings):
+    UPDATE_CHECK_DELAY_MS = 30_000     # 每日自动更新检查在启动后延迟进行，不与首屏争资源
+
+    def __init__(self, settings, update_fetch=None):
         super().__init__()
         self.settings = settings
+        # 更新检查的数据来源（测试注入替身；生产为 updater.fetch_latest_release）
+        self.update_fetch = update_fetch or updater.fetch_latest_release
         self.setWindowTitle("GPUViewer")
         self.resize(1280, 840)
         self.setMinimumSize(1200, 800)
@@ -131,8 +151,17 @@ class MainWindow(QMainWindow):
         self.daemon_label.setWordWrap(True)
         self.daemon_label.setStyleSheet(
             "color:#9aa4b2; font-size:9pt; background:transparent;")
+        # "有新版本"提示：仅每日自动检查发现新版时显示一行，点击查看详情（不弹窗）
+        self.update_hint = QLabel()
+        self.update_hint.setTextFormat(Qt.TextFormat.RichText)
+        self.update_hint.setOpenExternalLinks(False)
+        self.update_hint.setStyleSheet(
+            "color:#58a6ff; font-size:9pt; background:transparent;")
+        self.update_hint.linkActivated.connect(self._on_update_hint)
+        self.update_hint.hide()
         side_layout.addWidget(self.sidebar, 1)
         side_layout.addWidget(self.daemon_label)
+        side_layout.addWidget(self.update_hint)
         side_layout.addWidget(servers_btn)
         side_layout.addWidget(settings_btn)
 
@@ -167,6 +196,14 @@ class MainWindow(QMainWindow):
         self.sidebar.currentRowChanged.connect(self._nav)
 
         self._poller = None
+        # 更新检查的状态：线程归主窗所有（见 check_for_updates）
+        self._update_thread = None
+        self._update_result = None          # 最近一次检查结果，侧栏提示点击时展示
+        self._update_dialog = None
+        self._auto_update_timer = QTimer(self)
+        self._auto_update_timer.setSingleShot(True)
+        self._auto_update_timer.setInterval(self.UPDATE_CHECK_DELAY_MS)
+        self._auto_update_timer.timeout.connect(self._auto_check_updates)
         self._last_poll_ts = 0.0
         self._last_servers = []
         self._hist_sid = None                   # 已预取历史的服务器
@@ -300,6 +337,9 @@ class MainWindow(QMainWindow):
             self._poller.error.connect(self._on_poll_error)
         if not self._poller.isRunning():
             self._poller.start()
+        # 每日一次的静默更新检查随轮询启动（延迟进行）
+        if not self._auto_update_timer.isActive():
+            self._auto_update_timer.start()
 
     def _on_poll_error(self, msg):
         self.banner.setText("守护进程不可达：%s" % msg)
@@ -421,8 +461,87 @@ class MainWindow(QMainWindow):
 
     def show_settings(self):
         dlg = SettingsDialog(self.settings, self)
+        # 结果对话框以设置对话框为父：在这个（模态的）设置对话框之上仍可见、可操作
+        dlg.check_update_requested.connect(
+            lambda: self.check_for_updates(manual=True, parent=dlg))
         if dlg.exec():                          # 保存（accepted）后热重启轮询
             self._restart_polling()
+
+    # ---- 更新检查（第一档：只提醒 + 打开发布页，不做应用内下载与替换）----
+    def check_for_updates(self, manual: bool = True, parent=None):
+        """发起一次更新检查。请求在后台线程，界面不冻结。
+
+        manual=True ：立即弹出对话框，先显示"正在检查"，结果到了原地更新。
+        manual=False：每日自动检查——全程静默，仅发现新版时在侧栏显示一行提示。
+        """
+        current = self._update_thread
+        if current is not None and current.isRunning():
+            return                              # 已有检查在进行，不重复发起
+        self._retire_update_thread()
+        if manual:
+            self._update_dialog = UpdateDialog(parent or self)
+            self._update_dialog.show_checking(__version__)
+            self._update_dialog.open()          # 窗口模态、非阻塞
+        t = ApiCall(self.update_fetch, self)    # 归主窗所有：不重演"运行中的线程被回收→闪退"
+        t.done.connect(lambda release: self._on_update_checked(release, manual))
+        t.failed.connect(lambda msg: self._on_update_failed(msg, manual))
+        self._update_thread = t
+        t.start()
+
+    def _retire_update_thread(self):
+        """收掉上一次已结束的检查线程（已结束的线程才可安全销毁）。"""
+        t = self._update_thread
+        self._update_thread = None
+        if t is not None and not t.isRunning():
+            t.deleteLater()
+
+    def _on_update_checked(self, release, manual: bool):
+        try:
+            result = updater.evaluate(__version__, release)
+        except updater.UpdateCheckError as e:
+            self._on_update_failed(str(e), manual)
+            return
+        self._update_result = result
+        self.settings.mark_update_check(time.time())
+        # 结果落日志：每日自动检查是静默的，不留记录就无从确认它跑没跑、结果如何
+        logging.getLogger("gpuviewer.update").info("更新检查（%s）：%s", "手动" if manual else "自动",
+                                                   _update_summary(result))
+        if manual and self._update_dialog is not None and self._update_dialog.isVisible():
+            self._update_dialog.show_result(result)
+            return
+        # 自动检查，或用户在结果到达前已关掉对话框：不弹窗；有新版则改为侧栏提示
+        if result["status"] == "update_available":
+            self._show_update_hint(result["latest"]["version"])
+
+    def _on_update_failed(self, message: str, manual: bool):
+        logging.getLogger("gpuviewer.update").info("更新检查（%s）失败：%s",
+                                                   "手动" if manual else "自动", message)
+        if manual and self._update_dialog is not None and self._update_dialog.isVisible():
+            self._update_dialog.show_error(message)
+        # 自动检查失败保持完全静默：离线/内网是正常情形，不该每次启动都打扰
+
+    def _show_update_hint(self, version: str):
+        self.update_hint.setText(
+            '<a href="update" style="color:#58a6ff; text-decoration:none;">'
+            "● 有新版本 v%s，点击查看</a>" % version)
+        self.update_hint.show()
+
+    def _on_update_hint(self, _link=None):
+        result = self._update_result
+        if result is None:
+            return
+        dlg = UpdateDialog(self)
+        dlg.show_result(result)
+        dlg.open()
+        self._update_dialog = dlg
+
+    def _auto_check_updates(self):
+        """每天最多一次的静默检查（受设置开关控制）。"""
+        if not self.settings.auto_check_update:
+            return
+        if time.time() - float(self.settings.last_update_check or 0) < updater.CHECK_INTERVAL_S:
+            return
+        self.check_for_updates(manual=False)
 
     def _restart_polling(self):
         if self._poller:
@@ -451,9 +570,14 @@ class MainWindow(QMainWindow):
             self.run_setup_wizard()
 
     def shutdown(self):
+        self._auto_update_timer.stop()
         if self._poller:
             self._poller.stop()
             self._poller.wait(4000)
+        # 更新检查若还在途，等它结束（请求自带 5s 超时）：带着运行中的线程销毁主窗会触发 Qt abort
+        t = self._update_thread
+        if t is not None and t.isRunning():
+            t.wait(8000)
         # 先收托盘图标再等历史查询：后者可能要等到在途的 7d 查询结束（~十余秒），
         # 否则窗口已关而托盘图标还挂着，像"退不干净"。
         self.tray.icon.hide()

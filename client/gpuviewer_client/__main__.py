@@ -8,6 +8,7 @@ from pathlib import Path
 
 from PySide6.QtWidgets import QApplication
 
+from gpuviewer_client import __version__
 from gpuviewer_client.settings import AppSettings
 from gpuviewer_client.ui.main_window import MainWindow
 
@@ -176,7 +177,7 @@ def _process_cpu_s() -> float:
 def main():
     setup_logging()
     log = logging.getLogger("gpuviewer.client")
-    log.info("客户端启动")
+    log.info("客户端启动 v%s", __version__)
     app = QApplication(sys.argv)
     _install_qt_message_handler()          # 须在 QApplication 之后安装
     win = MainWindow(AppSettings())
