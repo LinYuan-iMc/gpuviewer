@@ -1,8 +1,17 @@
 """SQLite(WAL) 时序存储：写入快照标量、历史桶聚合查询、保留策略。"""
+import logging
 import sqlite3
 import threading
 import time
 from pathlib import Path
+
+log = logging.getLogger("gpuviewer.retention")
+
+# 清理分批：每批单独持锁并提交，批间让出锁——采样写入得以穿插。
+# 冷缓存实测：四表全表扫描 103s vs 走 ts 索引分批删除 10 万行 3.3s。
+_PRUNE_BATCH = 5000
+_PRUNE_YIELD_S = 0.01
+_SLOW_JOB_S = 30.0            # 保留任务超过此时长即告警（正常为数秒）
 
 _STATIC = {"cpu_total": "cpu_total", "load1": "load1", "load5": "load5", "load15": "load15",
            "mem_total": "mem_total", "mem_used": "mem_used", "mem_avail": "mem_avail",
@@ -20,18 +29,22 @@ CREATE TABLE IF NOT EXISTS samples(
   mem_total INTEGER, mem_used INTEGER, mem_avail INTEGER,
   swap_total INTEGER, swap_used INTEGER, uptime_s REAL);
 CREATE INDEX IF NOT EXISTS ix_samples ON samples(server_id, ts);
+CREATE INDEX IF NOT EXISTS ix_samples_ts ON samples(ts);
 CREATE TABLE IF NOT EXISTS gpu_samples(
   server_id TEXT NOT NULL, ts REAL NOT NULL, gpu_index INTEGER NOT NULL,
   util REAL, mem_util REAL, mem_used REAL, mem_total REAL,
   temp REAL, power_draw REAL, power_limit REAL, fan REAL);
 CREATE INDEX IF NOT EXISTS ix_gpu ON gpu_samples(server_id, gpu_index, ts);
+CREATE INDEX IF NOT EXISTS ix_gpu_samples_ts ON gpu_samples(ts);
 CREATE TABLE IF NOT EXISTS net_samples(
   server_id TEXT NOT NULL, ts REAL NOT NULL, iface TEXT NOT NULL, rx REAL, tx REAL);
 CREATE INDEX IF NOT EXISTS ix_net ON net_samples(server_id, iface, ts);
+CREATE INDEX IF NOT EXISTS ix_net_samples_ts ON net_samples(ts);
 CREATE TABLE IF NOT EXISTS disk_samples(
   server_id TEXT NOT NULL, ts REAL NOT NULL, mount TEXT NOT NULL,
   used INTEGER, total INTEGER, avail INTEGER, pct REAL);
 CREATE INDEX IF NOT EXISTS ix_disk ON disk_samples(server_id, mount, ts);
+CREATE INDEX IF NOT EXISTS ix_disk_samples_ts ON disk_samples(ts);
 """
 
 
@@ -74,6 +87,7 @@ class Storage:
         # history 查询移入线程后（api 层 asyncio.to_thread），同一条连接会被
         # 事件循环与工作线程并发使用——串行化全部库访问。
         self._lock = threading.Lock()
+        self._closing = False           # close() 置位：保留任务在下一步骤前退出
 
     # ---------- 写入 ----------
     def write_snapshot(self, server_id: str, snap: dict,
@@ -160,28 +174,98 @@ class Storage:
         row = self._db.execute("SELECT value FROM meta WHERE k = ?", (key,)).fetchone()
         return row[0] if row else 0.0
 
-    def aggregate_and_prune(self, now: float | None = None) -> None:
+    def _with_lock(self, fn):
         with self._lock:
-            self._aggregate_and_prune_impl(now)
+            return fn()
 
-    def _aggregate_and_prune_impl(self, now: float | None = None) -> None:
+    def _server_ids(self) -> list[str]:
+        """已有 server 列表——逐个沿索引 seek 取 distinct，O(服务器数)。
+
+        不用 SELECT DISTINCT：那是对整条 (server_id, ts) 索引的全扫描，
+        冷缓存下要读十几 MB。
+        """
+        out: list[str] = []
+        last = ""
+        while True:
+            row = self._with_lock(lambda: self._db.execute(
+                "SELECT server_id FROM samples WHERE server_id > ? "
+                "ORDER BY server_id LIMIT 1", (last,)).fetchone())
+            if row is None:
+                return out
+            out.append(row[0])
+            last = row[0]
+
+    def _yield_between_batches(self):
+        """批间让步。threading.Lock 不保证先来先得：主动睡一下，
+        让已经在等锁的采样写入先拿到。"""
+        time.sleep(_PRUNE_YIELD_S)
+
+    def _prune_batches(self, table: str, cutoff: float) -> int:
+        """删除 table 中 ts < cutoff 的行：分批、每批单独持锁并提交。
+
+        子查询靠 (table).ts 上的索引只定位待删行；没有该索引时它会退化成
+        "每批一次全表扫描"，比原来还糟——索引由 _SCHEMA 在启动时保证存在
+        （test_retention_locking 对查询计划有断言）。
+        """
+        deleted = 0
+        while not self._closing:
+            def _one_batch():
+                cur = self._db.execute(
+                    f"DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} "
+                    f"WHERE ts < ? LIMIT {int(_PRUNE_BATCH)})", (cutoff,))
+                n = cur.rowcount
+                if n:
+                    self._db.commit()
+                return n
+            n = self._with_lock(_one_batch)
+            deleted += n
+            if n < _PRUNE_BATCH:
+                return deleted
+            self._yield_between_batches()
+        return deleted
+
+    def aggregate_and_prune(self, now: float | None = None) -> None:
+        """保留策略：48h 前的原始数据聚合成分钟级；删除过期原始/聚合行。
+
+        绝不整体持锁。这个任务原先从头到尾攥着 storage 锁：平时库页都在
+        缓存里、几秒跑完看不出来；一旦缓存被挤掉、盘 I/O 又被训练任务抢占，
+        四表全表扫描实测 103s（夜间 4~9 分钟），期间三台机器的采样写入全部
+        排队——正是"接口毫秒级响应、数据却几分钟不更新"的成因。
+        现在每条语句单独持锁、删除分批并在批间让出：任务再慢也只是自己在
+        后台慢慢跑，采集不再停摆。
+        """
+        t0 = time.monotonic()
         now = now if now is not None else time.time()
-        self._db.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, value REAL)")
+        log.info("保留任务开始")
+        self._with_lock(lambda: self._db.execute(
+            "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, value REAL)"))
         raw_cutoff = now - 48 * 3600
         agg_cutoff = now - 30 * 86400
-        servers = [r[0] for r in self._db.execute(
-            "SELECT DISTINCT server_id FROM samples").fetchall()]
+        servers = self._server_ids()
         for raw_table, agg_table, tmpl in _AGG_SPECS:
             for srv in servers:
-                wm_key = f"agg_wm_{raw_table}:{srv}"     # 每表每 server 一条水位线
-                wm = self._watermark(wm_key)
+                wm_key = f"agg_wm_{raw_table}:{srv}"         # 每表每 server 一条水位线
+                wm = self._with_lock(lambda: self._watermark(wm_key))
                 sql = tmpl.format(raw=raw_table, agg=agg_table)
-                self._db.execute(sql, (srv, wm, raw_cutoff))
-                self._db.execute(
-                    "INSERT OR REPLACE INTO meta VALUES (?, ?)", (wm_key, raw_cutoff))
-            self._db.execute(f"DELETE FROM {raw_table} WHERE ts < ?", (raw_cutoff,))
-            self._db.execute(f"DELETE FROM {agg_table} WHERE ts < ?", (agg_cutoff,))
-        self._db.commit()
+
+                def _aggregate(sql=sql, srv=srv, wm=wm, wm_key=wm_key):
+                    self._db.execute(sql, (srv, wm, raw_cutoff))
+                    self._db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)",
+                                     (wm_key, raw_cutoff))
+
+                self._with_lock(_aggregate)
+                if self._closing:
+                    return
+            self._with_lock(self._db.commit)
+        t_prune = time.monotonic()
+        pruned = 0
+        for raw_table, agg_table, _ in _AGG_SPECS:
+            pruned += self._prune_batches(raw_table, raw_cutoff)
+            pruned += self._prune_batches(agg_table, agg_cutoff)
+        total = time.monotonic() - t0
+        msg = ("保留任务完成：聚合 %.1fs，清理 %.1fs（删 %d 行），合计 %.1fs",
+               t_prune - t0, time.monotonic() - t_prune, pruned, total)
+        (log.warning if total > _SLOW_JOB_S else log.info)(*msg)
 
     def db_size(self) -> int:
         for suffix in ("", "-wal", "-shm"):
@@ -194,4 +278,5 @@ class Storage:
         # 持锁关闭：工作线程可能正在执行语句（to_thread 写库/查询），
         # 无锁并发 close 是 C 层 use-after-close 访问违例。
         with self._lock:
+            self._closing = True      # 保留任务在下一步骤前让路，close 不被长任务拖住
             self._db.close()

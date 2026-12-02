@@ -1,0 +1,190 @@
+"""保留任务：不得整体持锁 / 清理走时间索引 / 分批删除精确。
+
+背景（2026-12-02 定案）：每小时聚合清理任务从头到尾持有 storage 锁。平时库页
+都在缓存里、几秒跑完；一旦缓存被挤掉、盘 I/O 又被同机训练任务抢占，四表全表
+扫描实测 103s（夜间 4~9 分钟），期间三台机器的采样写入全部排队——"接口毫秒级
+响应、数据却几分钟不更新"。部署后 16 小时内仍发生 5 次三机同步停摆，起点恰为
+"上次结束 + 60 分钟"。
+"""
+import logging
+import threading
+import time
+
+from gpuviewer_daemon import storage as st
+from gpuviewer_daemon.storage import Storage
+
+RAW_TABLES = ("samples", "gpu_samples", "net_samples", "disk_samples")
+AGG_TABLES = tuple(t + "_agg" for t in RAW_TABLES)
+NOW = 2_000_000.0
+
+
+def _snap(ts):
+    return {"ts": ts, "cpu": {}, "memory": {}, "host": {}, "gpus": [], "gpu_processes": [],
+            "net": [], "disks": [], "top_cpu": [], "top_mem": []}
+
+
+def _fill(s, server, tss):
+    for ts in tss:
+        s.write_snapshot(server, _snap(ts), {})
+
+
+def _plan(s, sql, args=()):
+    return " | ".join(r[3] for r in s._db.execute("EXPLAIN QUERY PLAN " + sql, args).fetchall())
+
+
+# ---------------------------------------------------------------- 走索引
+def test_prune_lookup_uses_ts_index(tmp_path):
+    """清理的定位子查询必须走 (table).ts 索引——没有它，分批删除会退化成
+    "每批一次全表扫描"，比原来还糟。原始表与聚合表都要有。"""
+    s = Storage(tmp_path / "t.db")
+    try:
+        for t in RAW_TABLES + AGG_TABLES:
+            plan = _plan(s, "SELECT rowid FROM %s WHERE ts < ? LIMIT 5000" % t, (NOW,))
+            assert "SCAN" not in plan, "%s 未走索引: %s" % (t, plan)
+            assert "INDEX" in plan, "%s 查询计划异常: %s" % (t, plan)
+    finally:
+        s.close()
+
+
+def test_server_ids_seek_not_full_scan(tmp_path):
+    """server 列表沿索引逐个 seek（O(服务器数)），不做全索引扫描。"""
+    s = Storage(tmp_path / "t.db")
+    try:
+        _fill(s, "b", [NOW])
+        _fill(s, "a", [NOW - 1, NOW - 2])
+        _fill(s, "c", [NOW - 3])
+        plan = _plan(s, "SELECT server_id FROM samples WHERE server_id > ? "
+                        "ORDER BY server_id LIMIT 1", ("",))
+        assert "SCAN" not in plan, plan
+        assert s._server_ids() == ["a", "b", "c"]
+    finally:
+        s.close()
+
+
+# ---------------------------------------------------------------- 分批删除
+def test_prune_is_batched_and_exact(tmp_path, monkeypatch):
+    """跨多个批次删除：恰好删掉过期的，新的一行不动；批间确有让步。"""
+    monkeypatch.setattr(st, "_PRUNE_BATCH", 7)
+    s = Storage(tmp_path / "t.db")
+    try:
+        _fill(s, "a", [NOW - 60 * 3600 - i for i in range(50)])      # 50 行过期
+        _fill(s, "a", [NOW - 3600 + i for i in range(5)])            # 5 行保留
+        yields = []
+        monkeypatch.setattr(s, "_yield_between_batches", lambda: yields.append(1))
+        s.aggregate_and_prune(NOW)
+        left = s._db.execute("SELECT COUNT(*) FROM samples").fetchone()[0]
+        assert left == 5
+        assert s._db.execute("SELECT MIN(ts) FROM samples").fetchone()[0] >= NOW - 3600
+        assert len(yields) >= 6                           # 50/7 → 至少 7 批，批间让步
+    finally:
+        s.close()
+
+
+def test_prune_stops_when_more_than_one_batch_remains(tmp_path, monkeypatch):
+    """剩余行数恰为批大小整数倍时不能漏删，也不能死循环。"""
+    monkeypatch.setattr(st, "_PRUNE_BATCH", 10)
+    monkeypatch.setattr(st, "_PRUNE_YIELD_S", 0)
+    s = Storage(tmp_path / "t.db")
+    try:
+        _fill(s, "a", [NOW - 60 * 3600 - i for i in range(20)])      # 恰 2 批
+        s.aggregate_and_prune(NOW)
+        assert s._db.execute("SELECT COUNT(*) FROM samples").fetchone()[0] == 0
+    finally:
+        s.close()
+
+
+# ---------------------------------------------------------------- 不整体持锁
+def test_sampling_writes_interleave_during_retention(tmp_path, monkeypatch):
+    """保留任务执行期间，采样写入必须能插进去（行为验证，非看代码）。
+
+    在"批间让步"处从另一个线程真实执行 write_snapshot：若任务仍整体持锁，
+    这次写入会一直阻塞到超时。"""
+    monkeypatch.setattr(st, "_PRUNE_BATCH", 5)
+    s = Storage(tmp_path / "t.db")
+    try:
+        _fill(s, "a", [NOW - 60 * 3600 - i for i in range(40)])
+        done = []
+
+        def write_during_yield():
+            result = {}
+
+            def target():
+                result["ok"] = s.write_snapshot("a", _snap(NOW), {})
+
+            th = threading.Thread(target=target, daemon=True)
+            th.start()
+            th.join(3.0)
+            done.append(not th.is_alive())
+
+        monkeypatch.setattr(s, "_yield_between_batches", write_during_yield)
+        t0 = time.monotonic()
+        s.aggregate_and_prune(NOW)
+        assert done and all(done), "任务执行期间采样写入被阻塞超过 3s（仍在整体持锁）"
+        # 让步期间写入的是新数据（ts=NOW），不被清理
+        assert s._db.execute("SELECT COUNT(*) FROM samples WHERE ts = ?",
+                             (NOW,)).fetchone()[0] == len(done)
+        assert time.monotonic() - t0 < 5
+    finally:
+        s.close()
+
+
+def test_retention_takes_lock_per_statement_not_once(tmp_path):
+    """结构兜底：任务过程中锁被多次获取（每条语句一次），而不是从头到尾一次。"""
+    s = Storage(tmp_path / "t.db")
+    try:
+        _fill(s, "a", [NOW - 60 * 3600 - i for i in range(3)])
+        real = s._lock
+        acquisitions = []
+
+        class CountingLock:
+            def __enter__(self_inner):
+                acquisitions.append(1)
+                return real.__enter__()
+
+            def __exit__(self_inner, *a):
+                return real.__exit__(*a)
+
+        s._lock = CountingLock()
+        s.aggregate_and_prune(NOW)
+        # 12 条聚合语句 + 水位线 + 提交 + 8 张表的清理批次……远多于 1 次
+        assert len(acquisitions) > 20, "持锁次数 %d——疑似整体持锁" % len(acquisitions)
+    finally:
+        s.close()
+
+
+def test_closing_stops_retention_before_touching_closed_db(tmp_path):
+    """close() 之后任务在下一步骤前让路：不会对已关闭的连接执行语句。"""
+    s = Storage(tmp_path / "t.db")
+    _fill(s, "a", [NOW - 60 * 3600 - i for i in range(3)])
+    s._closing = True
+    s.aggregate_and_prune(NOW)                 # 不抛异常即通过
+    s._closing = False
+
+
+# ---------------------------------------------------------------- 可观测性
+def test_retention_logs_duration(tmp_path, caplog):
+    """任务此前零日志（导致排障时被误判排除）：现在记录开始与耗时。"""
+    s = Storage(tmp_path / "t.db")
+    try:
+        _fill(s, "a", [NOW - 60 * 3600 - i for i in range(3)])
+        with caplog.at_level(logging.INFO, logger="gpuviewer.retention"):
+            s.aggregate_and_prune(NOW)
+        msgs = [r.getMessage() for r in caplog.records]
+        assert any("保留任务开始" in m for m in msgs)
+        done = [m for m in msgs if "保留任务完成" in m]
+        assert done and "删 3 行" in done[0] and "合计" in done[0]
+    finally:
+        s.close()
+
+
+def test_slow_retention_is_logged_as_warning(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(st, "_SLOW_JOB_S", 0.0)
+    s = Storage(tmp_path / "t.db")
+    try:
+        _fill(s, "a", [NOW - 60 * 3600])
+        with caplog.at_level(logging.INFO, logger="gpuviewer.retention"):
+            s.aggregate_and_prune(NOW)
+        done = [r for r in caplog.records if "保留任务完成" in r.getMessage()]
+        assert done and done[0].levelno == logging.WARNING
+    finally:
+        s.close()

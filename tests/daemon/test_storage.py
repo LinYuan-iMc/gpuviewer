@@ -57,10 +57,16 @@ def test_db_size(store, make_snapshot):
 
 
 def test_agg_tables_have_indexes(store):
+    """聚合表索引带 ix_agg_ 前缀、不与原始表索引重名（重名会被 IF NOT EXISTS 静默跳过）。
+    2026-12 起每表另有 ts 索引（供保留任务按时间范围删除），故按集合而非单名断言。"""
     rows = store._db.execute(
         "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'").fetchall()
-    idx = {tbl: name for name, tbl in rows}
-    assert idx.get("samples_agg") == "ix_agg_samples_agg"
-    assert idx.get("gpu_samples_agg") == "ix_agg_gpu"
-    assert idx.get("net_samples_agg") == "ix_agg_net"
-    assert idx.get("disk_samples_agg") == "ix_agg_disk"
+    idx: dict = {}
+    for name, tbl in rows:
+        idx.setdefault(tbl, set()).add(name)
+    assert "ix_agg_samples_agg" in idx.get("samples_agg", set())
+    assert "ix_agg_gpu" in idx.get("gpu_samples_agg", set())
+    assert "ix_agg_net" in idx.get("net_samples_agg", set())
+    assert "ix_agg_disk" in idx.get("disk_samples_agg", set())
+    names = [name for name, _ in rows]
+    assert len(names) == len(set(names)), "索引名重复"
