@@ -1,0 +1,166 @@
+"""重绘开销控制：数值动画限帧 + 历史页不可见时不渲染。
+
+背景（2026-12-02 事件级剖析）：每次切换页面后主线程要忙约 245ms，其中约
+18 次整窗合成来自数值动画帧——QVariantAnimation 以约 60fps 重绘，而 1s 轮询
+下数值每秒都变，等于每秒有 300ms 在全速重绘窗口。另有 86~216ms 的历史图表
+渲染发生在页面不可见时（侧栏换机触发的预取）。
+"""
+from PySide6.QtCore import QEventLoop, QTimer
+from PySide6.QtWidgets import QStackedWidget, QWidget
+
+
+def _pump(ms):
+    loop = QEventLoop()
+    QTimer.singleShot(ms, loop.quit)
+    loop.exec()
+
+
+# ---------------------------------------------------------------- 数值动画限帧
+def test_value_animation_is_frame_limited(qapp, monkeypatch):
+    """一次 300ms 过渡的重绘帧数有上限（约 20fps → 不超过 8 帧；60fps 下约 18 帧），
+    且终值精确到位、单调逼近。"""
+    from gpuviewer_client.ui.widgets import UsageBar
+
+    bar = UsageBar()
+    frames = []
+    monkeypatch.setattr(bar, "update", lambda: frames.append(bar._disp))
+    bar.set_value(80.0)
+    _pump(450)
+    assert bar._disp == 80.0
+    assert 2 <= len(frames) <= 8, "重绘 %d 帧——动画未被限帧" % len(frames)
+    assert frames == sorted(frames)
+
+
+def test_first_frame_is_immediate(qapp, monkeypatch):
+    """set_value 后立即出第一帧（否则首个步长内还显示旧值，1s 轮询下会一直滞后）。"""
+    from gpuviewer_client.ui.widgets import UsageBar
+
+    bar = UsageBar()
+    seen = []
+    monkeypatch.setattr(bar, "update", lambda: seen.append(bar._disp))
+    bar.set_value(100.0)
+    assert seen and seen[0] == 0.0            # 起点
+    _pump(130)                                # Windows 粗定时器分辨率 15.6ms：首个步长可能落在 ~62ms
+    assert 0.0 < bar._disp < 100.0            # 一步之后已经在动，且尚未到终点
+
+
+def test_animation_follows_rapid_updates(qapp, monkeypatch):
+    """数值连续变化（含反向）：每次都从当前显示值出发追赶，终值精确。"""
+    from gpuviewer_client.ui.widgets import UsageBar
+
+    bar = UsageBar()
+    monkeypatch.setattr(bar, "update", lambda: None)
+    bar.set_value(100.0)
+    _pump(160)
+    mid = bar._disp
+    assert 0 <= mid < 100
+    bar.set_value(10.0)
+    _pump(450)
+    assert bar._disp == 10.0
+
+
+def test_none_value_stops_animation(qapp):
+    from gpuviewer_client.ui.widgets import UsageBar
+
+    bar = UsageBar()
+    bar.set_value(50.0)
+    bar.set_value(None)
+    _pump(400)
+    assert bar._disp is None and not bar._anim.isActive()
+
+
+# ---------------------------------------------------------------- 历史页渲染门控
+class _Sig:
+    def __init__(self):
+        self._f = None
+
+    def connect(self, f):
+        self._f = f
+
+    def emit(self, v):
+        if self._f:
+            self._f(v)
+
+
+
+
+def _sync_fetcher(monkeypatch):
+    """同步完成的 fetcher 替身；载荷带 server 名以便区分是哪台机器的数据。"""
+    import gpuviewer_client.ui.history_page as hp
+
+    def factory(base, token, sid, keys, t_from, t_to, max_points=500):
+        f = type("F", (), {"done": _Sig(), "failed": _Sig()})()
+        payload = {"server": sid, "keys": {k: [[0, 1], [1, 2]] for k in keys}}
+
+        def start():
+            f.done.emit(payload)
+        f.start = start
+        return f
+
+    monkeypatch.setattr(hp, "HistoryFetcher", factory)
+    return factory
+
+
+def _stacked(qapp, make_settings, monkeypatch):
+    from gpuviewer_client.ui.history_page import HistoryPage
+
+    _sync_fetcher(monkeypatch)
+    stack = QStackedWidget()
+    other = QWidget()
+    page = HistoryPage(make_settings())
+    stack.addWidget(other)                       # index 0：别的页面
+    stack.addWidget(page)                        # index 1：历史页
+    stack.show()
+    qapp.processEvents()
+    return stack, page
+
+
+def test_hidden_history_page_defers_render_until_shown(qapp, make_settings, monkeypatch):
+    """页面不可见时到达的数据只入缓存不渲染；打开页面时才画。"""
+    stack, page = _stacked(qapp, make_settings, monkeypatch)
+    page.show_history("l40", 1)                  # 侧栏换机触发的预取：此时用户在看别的页
+    assert page._last_payload is None and page._pending_render is True
+    stack.setCurrentIndex(1)
+    qapp.processEvents()
+    assert page._last_payload is not None and page._last_payload["server"] == "l40"
+    assert page._pending_render is False
+    stack.close()
+
+
+def test_visible_history_page_renders_immediately(qapp, make_settings, monkeypatch):
+    stack, page = _stacked(qapp, make_settings, monkeypatch)
+    stack.setCurrentIndex(1)
+    qapp.processEvents()
+    page.show_history("l40", 1)                  # 用户正在看：数据到了直接画
+    assert page._last_payload is not None and page._last_payload["server"] == "l40"
+    stack.close()
+
+
+def test_shown_page_never_displays_another_servers_data(qapp, make_settings, monkeypatch):
+    """看过 L40 的历史 → 切走 → 换到 4090（预取在隐藏状态下完成）→ 再打开：
+    必须是 4090 的曲线，不能把 L40 的旧图留在 4090 的标题下。"""
+    stack, page = _stacked(qapp, make_settings, monkeypatch)
+    stack.setCurrentIndex(1)
+    qapp.processEvents()
+    page.show_history("l40", 1)
+    assert page._last_payload["server"] == "l40"
+    stack.setCurrentIndex(0)
+    qapp.processEvents()
+    page.show_history("rtx4090", 1)              # 隐藏状态：不渲染（旧曲线已清、记下待画）
+    assert page._pending_render is True
+    assert page._rendered_key == ("l40", 1)      # 还没有为 4090 画过
+    stack.setCurrentIndex(1)
+    qapp.processEvents()
+    assert page._last_payload["server"] == "rtx4090"
+    assert page._rendered_key == ("rtx4090", 1)
+    stack.close()
+
+
+def test_standalone_page_keeps_rendering(qapp, make_settings, monkeypatch):
+    """不在页面容器里的历史页（测试/独立构造）保持原行为：直接渲染。"""
+    from gpuviewer_client.ui.history_page import HistoryPage
+
+    _sync_fetcher(monkeypatch)
+    page = HistoryPage(make_settings())
+    page.show_history("l40", 1)
+    assert page._last_payload is not None

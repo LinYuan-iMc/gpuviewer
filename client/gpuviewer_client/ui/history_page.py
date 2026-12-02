@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSlider,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -333,6 +334,9 @@ class HistoryPage(QScrollArea):
         self._enabled_gpus: set[int] = set()    # 空=全部可见
         self._enabled_ifaces: set[str] = set()
         self._last_payload: dict | None = None
+        # 可见性门控（见 _render_if_shown）：页面不可见时到达的数据只入缓存不渲染
+        self._pending_render = False                 # 有数据到了但还没画
+        self._rendered_key = None                    # 屏上曲线对应的 (server, hours)
         pg.setConfigOptions(antialias=False)         # 性能优先（uPlot 范式：AA 是多曲线重绘头号开销）
         pg.setConfigOption("background", pg.mkColor(0, 0, 0, 0))   # 透明底透出毛玻璃
         pg.setConfigOption("foreground", pg.mkColor(154, 164, 178))
@@ -615,7 +619,7 @@ class HistoryPage(QScrollArea):
         key = (server_id, hours)
         cached = self._cached(key)
         if cached is not None:
-            self._render(cached)
+            self._render_if_shown(cached)
             return
         if key in self._in_flight_keys():
             return                              # 同一查询已在途（含已让出的旧 fetcher）
@@ -680,7 +684,34 @@ class HistoryPage(QScrollArea):
         self._cache.put(key, payload)
         self._cache_ts[key] = time.time()
         if key == (self._server_id, self._hours):
+            self._render_if_shown(payload)
+
+    def _is_shown(self) -> bool:
+        """页面是否正被用户看着：在栈式页面容器里须为当前页且窗口可见。
+        不在任何 QStackedWidget 里（独立构造/测试）视为显示，保持原有行为。"""
+        w = self.parentWidget()
+        while w is not None and not isinstance(w, QStackedWidget):
+            w = w.parentWidget()
+        if w is None:
+            return True
+        return w.currentIndex() == w.indexOf(self) and w.window().isVisible()
+
+    def _render_if_shown(self, payload: dict):
+        """页面正被看着才渲染。7 张图一次渲染实测占主线程 86~216ms——此前
+        侧栏换机触发的预取、后台到达的数据，都会在页面不可见时照画不误，
+        把这份开销压在用户正在看的详情页上。不可见时只留缓存，待 showEvent 再画。"""
+        if self._is_shown():
             self._render(payload)
+        else:
+            self._pending_render = True
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        key = (self._server_id, self._hours)
+        if self._pending_render or self._rendered_key != key:
+            cached = self._cached(key)
+            if cached is not None:
+                self._render(cached)          # 无缓存：在途查询完成时页面已可见，_on_done 会直接渲染
 
     # ------------------------------------------------------------------ 渲染
     @staticmethod
@@ -873,6 +904,8 @@ class HistoryPage(QScrollArea):
         self._error_label.clear()
         self._error_label.hide()
         self._last_payload = payload
+        self._pending_render = False
+        self._rendered_key = (self._server_id, self._hours)
         data = payload.get("keys", {})
         if not hasattr(self, "_curves"):
             self._curves = {}      # title -> {key: (PlotDataItem, color)}

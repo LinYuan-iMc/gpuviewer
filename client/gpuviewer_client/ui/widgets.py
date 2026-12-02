@@ -6,6 +6,7 @@
 - Sparkline：迷你趋势线（总览卡片用，2 分钟历史一眼可读）
 语义色与 API（set_value/update_gpu 等）与 v1 兼容，_pct 仍为目标值。
 """
+import time
 from collections import deque
 
 from PySide6.QtCore import (
@@ -129,14 +130,26 @@ class GlassCard(QFrame):
 
 
 class _Anim:
-    """数值缓动混入：目标值立即生效（_pct），显示值 300ms OutCubic 追赶。"""
+    """数值缓动混入：目标值立即生效（_pct），显示值 300ms OutCubic 追赶。
+
+    帧率刻意压到约 20fps（每 _ANIM_STEP_MS 一帧，共 6 帧）。原先用
+    QVariantAnimation，它跟着 Qt 动画驱动器的节拍走（约 60fps，18 帧）：
+    1s 轮询下数值每秒都变，等于每秒有 300ms 在以 60 帧重绘窗口，页面切换
+    后紧接着也是一整段动画帧——实测每次切换主线程要忙约 245ms，其中约
+    18 次整窗合成来自动画帧。进度条/环形仪表在 20fps 下观感无差别。
+    """
+
+    _ANIM_MS = 300
+    _ANIM_STEP_MS = 50
 
     def _anim_init(self):
         self._disp = 0.0
-        self._anim = QVariantAnimation(self)
-        self._anim.setDuration(300)
-        self._anim.setEasingCurve(QEasingCurve.OutCubic)
-        self._anim.valueChanged.connect(self._anim_tick)
+        self._anim_from = 0.0
+        self._anim_target = 0.0
+        self._anim_t0 = 0.0
+        self._anim = QTimer(self)
+        self._anim.setInterval(self._ANIM_STEP_MS)
+        self._anim.timeout.connect(self._anim_tick)
 
     def _anim_to(self, target):
         if target is None:
@@ -144,13 +157,21 @@ class _Anim:
             self._disp = None
             self.update()
             return
+        self._anim_from = 0.0 if self._disp is None else float(self._disp)
+        self._anim_target = float(target)
+        self._anim_t0 = time.monotonic()
         self._anim.stop()
-        self._anim.setStartValue(float(self._disp or 0.0))
-        self._anim.setEndValue(float(target))
+        self._anim_tick()               # 立即出第一帧，否则首个步长内还显示旧值
         self._anim.start()
 
-    def _anim_tick(self, v):
-        self._disp = float(v)
+    def _anim_tick(self):
+        t = (time.monotonic() - self._anim_t0) / (self._ANIM_MS / 1000.0)
+        if t >= 1.0:
+            self._anim.stop()
+            self._disp = self._anim_target
+        else:
+            k = 1.0 - (1.0 - t) ** 3     # OutCubic
+            self._disp = self._anim_from + (self._anim_target - self._anim_from) * k
         self.update()
 
 
