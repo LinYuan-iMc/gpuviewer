@@ -188,3 +188,53 @@ def test_slow_retention_is_logged_as_warning(tmp_path, monkeypatch, caplog):
         assert done and done[0].levelno == logging.WARNING
     finally:
         s.close()
+
+
+# ---------------------------------------------------------------- 聚合阶段
+def test_aggregation_reads_only_the_recent_window(tmp_path):
+    """聚合"最近一小时"的读取必须走 ts 索引。
+
+    只按 server_id 约束时，(server_id, gpu_index, ts) 这类索引只能定位到"该服务器
+    的全部条目"——冷缓存下等于每张表、每台服务器把整条索引扫一遍：线上实测聚合
+    阶段 114s、期间采样断档最长 37s（同一次任务里清理部分只要 2.8s）。
+    """
+    from gpuviewer_daemon.storage import _AGG_SPECS, _ts_index
+
+    s = Storage(tmp_path / "t.db")
+    try:
+        for raw_table, agg_table, tmpl in _AGG_SPECS:
+            sql = tmpl.format(raw=raw_table, agg=agg_table, tsix=_ts_index(raw_table))
+            assert "INDEXED BY %s" % _ts_index(raw_table) in sql
+            select = sql.split("INSERT INTO %s " % agg_table, 1)[1]
+            plan = _plan(s, select, ("srv", NOW - 3600, NOW))
+            assert _ts_index(raw_table) in plan and "ts>?" in plan, "%s: %s" % (raw_table, plan)
+    finally:
+        s.close()
+
+
+def test_retention_loop_survives_a_failing_run(tmp_path, caplog):
+    """单次保留任务抛异常，不能让保留循环就此终止（否则再也无人清理数据）；
+    失败要留下带堆栈的错误日志。"""
+    import asyncio
+    import logging
+
+    from gpuviewer_daemon.app import Daemon
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text("[daemon]" + chr(10) + 'token = "t"' + chr(10), encoding="utf-8")
+    d = Daemon(cfg)
+
+    class Boom:
+        calls = 0
+
+        def aggregate_and_prune(self):
+            Boom.calls += 1
+            raise RuntimeError("disk on fire")
+
+    d.storage = Boom()
+    with caplog.at_level(logging.ERROR, logger="gpuviewer.retention"):
+        asyncio.run(d._run_retention_once())
+        asyncio.run(d._run_retention_once())       # 第一次失败后，第二次仍会被执行
+    assert Boom.calls == 2
+    failed = [r for r in caplog.records if "保留任务失败" in r.getMessage()]
+    assert len(failed) == 2 and failed[0].exc_info is not None

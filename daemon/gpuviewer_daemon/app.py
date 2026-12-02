@@ -44,8 +44,17 @@ class Daemon:
     async def _retention_loop(self):
         while True:
             await asyncio.sleep(self._retention_period)
+            await self._run_retention_once()
+
+    async def _run_retention_once(self):
+        """跑一轮保留任务。单次失败只记日志、不影响下一轮——否则一次异常
+        （磁盘满、库被占用等）之后循环就此终止，再也无人清理数据。"""
+        import logging
+        try:
             # 聚合+清理扫百万行级原始表，同样不得阻塞事件循环
             await asyncio.to_thread(self.storage.aggregate_and_prune)
+        except Exception:                                    # noqa: BLE001
+            logging.getLogger("gpuviewer.retention").exception("保留任务失败，下一周期重试")
 
     def snapshot_payload(self) -> dict:
         servers = ([m.state() for m in self.scheduler.monitors.values()]

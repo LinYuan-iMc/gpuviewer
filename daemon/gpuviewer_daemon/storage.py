@@ -54,24 +54,33 @@ def _agg_schema() -> str:
 
 
 _AGG_SPECS = [
+    # 聚合读取强制走 ts 索引（INDEXED BY）：条件只有 server_id 与时间段时，查询规划器
+    # 会选 (server_id, gpu_index, ts) 这类旧索引——它只能定位到"该服务器的全部条目"，
+    # 冷缓存下等于每表每台服务器把整条索引扫一遍（线上实测聚合阶段 114s、采样断档
+    # 最长 37s）。ts 索引只触碰"水位线之后"的那一小段。索引名由 _ts_index 给出。
     ("samples", "samples_agg",
      "INSERT INTO {agg} SELECT server_id, CAST(ts/60 AS INTEGER)*60, AVG(cpu_total), "
      "AVG(load1), AVG(load5), AVG(load15), AVG(mem_total), AVG(mem_used), "
      "AVG(mem_avail), AVG(swap_total), AVG(swap_used), AVG(uptime_s) "
-     "FROM {raw} WHERE server_id = ? AND ts > ? AND ts < ? GROUP BY server_id, 2"),
+     "FROM {raw} INDEXED BY {tsix} WHERE server_id = ? AND ts > ? AND ts < ? GROUP BY server_id, 2"),
     ("gpu_samples", "gpu_samples_agg",
      "INSERT INTO {agg} SELECT server_id, CAST(ts/60 AS INTEGER)*60, gpu_index, AVG(util), "
      "AVG(mem_util), AVG(mem_used), AVG(mem_total), AVG(temp), AVG(power_draw), "
-     "AVG(power_limit), AVG(fan) FROM {raw} WHERE server_id = ? AND ts > ? AND ts < ? "
+     "AVG(power_limit), AVG(fan) FROM {raw} INDEXED BY {tsix} WHERE server_id = ? AND ts > ? AND ts < ? "
      "GROUP BY server_id, 2, gpu_index"),
     ("net_samples", "net_samples_agg",
      "INSERT INTO {agg} SELECT server_id, CAST(ts/60 AS INTEGER)*60, iface, AVG(rx), "
-     "AVG(tx) FROM {raw} WHERE server_id = ? AND ts > ? AND ts < ? GROUP BY server_id, 2, iface"),
+     "AVG(tx) FROM {raw} INDEXED BY {tsix} WHERE server_id = ? AND ts > ? AND ts < ? GROUP BY server_id, 2, iface"),
     ("disk_samples", "disk_samples_agg",
      "INSERT INTO {agg} SELECT server_id, CAST(ts/60 AS INTEGER)*60, mount, AVG(used), "
-     "AVG(total), AVG(avail), AVG(pct) FROM {raw} WHERE server_id = ? AND ts > ? AND ts < ? "
+     "AVG(total), AVG(avail), AVG(pct) FROM {raw} INDEXED BY {tsix} WHERE server_id = ? AND ts > ? AND ts < ? "
      "GROUP BY server_id, 2, mount"),
 ]
+
+
+def _ts_index(raw_table: str) -> str:
+    """原始表上 (ts) 索引的名字——由 _SCHEMA 在启动时保证存在（ix_<表名>_ts）。"""
+    return "ix_%s_ts" % raw_table
 
 
 class Storage:
@@ -246,7 +255,8 @@ class Storage:
             for srv in servers:
                 wm_key = f"agg_wm_{raw_table}:{srv}"         # 每表每 server 一条水位线
                 wm = self._with_lock(lambda: self._watermark(wm_key))
-                sql = tmpl.format(raw=raw_table, agg=agg_table)
+                sql = tmpl.format(raw=raw_table, agg=agg_table,
+                                  tsix=_ts_index(raw_table))
 
                 def _aggregate(sql=sql, srv=srv, wm=wm, wm_key=wm_key):
                     self._db.execute(sql, (srv, wm, raw_cutoff))
@@ -256,6 +266,9 @@ class Storage:
                 self._with_lock(_aggregate)
                 if self._closing:
                     return
+                # 聚合语句之间同样让步：锁不保证先来先得，不让的话等锁的采样写入
+                # 要等好几条语句连着跑完（冷缓存实测单次断档 ~4s；让步后约一条语句的时长）
+                self._yield_between_batches()
             self._with_lock(self._db.commit)
         t_prune = time.monotonic()
         pruned = 0
