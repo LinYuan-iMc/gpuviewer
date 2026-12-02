@@ -1,8 +1,33 @@
 # GPUViewer
 
 [![CI](https://github.com/LinYuan-iMc/gpuviewer/actions/workflows/ci.yml/badge.svg)](../../actions)
+[![Release](https://img.shields.io/github/v/release/LinYuan-iMc/gpuviewer)](https://github.com/LinYuan-iMc/gpuviewer/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org)
+
+**English** · [中文说明](#中文说明)
+
+Real-time GPU cluster monitoring with history, built for small labs: a **zero-root Linux daemon plus a Windows desktop client**. Enter a server's SSH address once in the client and the setup wizard deploys everything else — no root, and nothing to install on the other machines.
+
+- **All the metrics**: per-GPU utilization, memory, temperature, power and fan; a per-process GPU table (nvitop-style: SM%, memory bandwidth, host CPU% and RSS, memory share); CPU, memory and load; disks; network rates; top processes.
+- **Many servers, one window**: overview cards for every host, a detail page per host, refreshed every second.
+- **History**: 48 hours of raw samples plus 30 days of per-minute aggregates, multi-GPU curves, linked zoom and per-series statistics.
+- **Zero-install SSH collection**: the daemon probes the other hosts over SSH; they only need `python3`. Add or remove servers while it runs.
+- **Lightweight**: about 63 MB RSS and 1.4 % of one core for the daemon while polling two 8-GPU hosts at 1 Hz.
+
+**Quick start** — download `GPUViewer.exe` from [Releases](https://github.com/LinYuan-iMc/gpuviewer/releases) (single file, no Python needed), or run from source on Windows 10/11 with Python 3.10+:
+
+```powershell
+git clone https://github.com/LinYuan-iMc/gpuviewer.git
+cd gpuviewer
+powershell -ExecutionPolicy Bypass -File scripts\quickstart_windows.ps1
+```
+
+The daemon runs on one Linux host as an ordinary user (Python 3.10+). Release notes live in [CHANGELOG.md](CHANGELOG.md); the architecture diagram is below.
+
+---
+
+## 中文说明
 
 多服务器 GPU 集群实时监控与历史趋势查看器：**Linux 服务器端零 root 采集守护进程 + Windows 桌面客户端**。第一次使用只需在客户端里输入服务器的 SSH 地址/账号/密码，初始化向导会自动完成其余一切——部署、配置、启动、绑定。
 
