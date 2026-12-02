@@ -524,6 +524,9 @@ def collect(base="/proc", interval=0.2, top_n=10, want_pmon=True):
     mem = safe(read_mem, base)
     disks = safe(read_disks, base)
     net = safe(read_net, base)
+    # 时间戳在网络计数器读完的这一刻打：原先在整个探针结束时打（nvidia-smi 可能又慢
+    # 几秒），_net_rates 用相邻时间戳之差算速率，dt 偏大 → 速率系统性偏低
+    ts = time.time()
     # read_top 遍历全部 /proc/<pid>（高负载机上 0.5s），且不依赖 nvidia-smi
     # 的结果——必须放在收割之前与三路 nvidia-smi 重叠，否则白等一个窗口。
     top = safe(read_top, base, top_n) or ([], [])
@@ -540,7 +543,7 @@ def collect(base="/proc", interval=0.2, top_n=10, want_pmon=True):
     g_text, a_text, pm_text = harvest(pg, "gpu"), harvest(pp, "apps"), harvest(pm, "pmon")
     gpus = safe(read_gpus, base, g_text)
     gprocs = safe(read_gpu_processes, base, gpus or [], a_text, pm_text)
-    return {"ts": time.time(), "errors": errors,
+    return {"ts": ts, "errors": errors,
             "host": host or {}, "cpu": cpu or {}, "memory": mem or {},
             "disks": disks or [], "gpus": gpus or [], "gpu_processes": gprocs or [],
             "net": net or [], "top_cpu": top[0], "top_mem": top[1],

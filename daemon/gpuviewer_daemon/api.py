@@ -1,6 +1,7 @@
 """HTTP API：全部端点 Bearer Token 认证。"""
 import asyncio
 import json
+import secrets
 import sqlite3
 import time
 
@@ -16,7 +17,10 @@ def make_app(daemon) -> FastAPI:
     def _auth(request: Request):
         token = daemon.config.daemon.token
         auth = request.headers.get("authorization", "")
-        if not token or auth != "Bearer " + token:
+        expected = "Bearer " + token
+        # 常量时间比较：按字节短路比较在理论上会泄漏 token 前缀（内网 HTTP 抖动下
+        # 实际不可利用，属加固）
+        if not token or not secrets.compare_digest(auth.encode(), expected.encode()):
             raise HTTPException(status_code=401, detail="invalid token")
 
     def _exists(server_id: str) -> bool:
@@ -88,7 +92,7 @@ def make_app(daemon) -> FastAPI:
             raise HTTPException(status_code=422, detail="keys/from/to required")
         try:
             t_from, t_to = float(q["from"]), float(q["to"])
-            max_points = int(q.get("max_points", 500))
+            max_points = min(5000, max(1, int(q.get("max_points", 500))))  # 封顶：一次 history 不返回几十万点
         except ValueError:
             raise HTTPException(status_code=422, detail="from/to/max_points must be numeric")
         key_list = [k for k in q["keys"].split(",") if k]

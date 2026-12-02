@@ -196,10 +196,9 @@ class OverviewPage(QScrollArea):
         self._host.setMinimumSize(self._host.sizeHint())
 
     def _disk_warn(self):
-        if self._disk_warn_pct is not None:
-            return self._disk_warn_pct
-        from gpuviewer_client.settings import AppSettings
-        return AppSettings().disk_warn_pct
+        # 阈值由 MainWindow._sync_overview_settings 下发；未下发时用默认值。
+        # 原先在此 new AppSettings() 读注册表——每张卡每次轮询一次。
+        return self._disk_warn_pct if self._disk_warn_pct is not None else 90.0
 
     def card_names(self):
         return [c.name_label.text() for c in self._cards.values()]

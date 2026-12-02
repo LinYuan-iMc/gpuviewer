@@ -560,7 +560,7 @@ class HistoryPage(QScrollArea):
         signature = (gpu_n, tuple(self._ifaces))
         if signature != getattr(self, "_selector_sig", None):
             self._selector_sig = signature
-            self._rebuild_selector()      # 仅元数据变化时重建（每 5s 轮询不再抖动）
+            self._rebuild_selector()      # 仅元数据变化时重建（每秒轮询不再抖动）
         if self._server_id in names:
             self.title_label.setText("%s · 历史趋势" % names[self._server_id])
 
@@ -633,10 +633,7 @@ class HistoryPage(QScrollArea):
         f.failed.connect(lambda msg, k=key: self._on_fetch_failed(k, msg))
         # 没有缓存可用：屏上的旧曲线是别的服务器/时间范围的数据，不能留在新标题
         # 下冒充。清空并提示加载中——7d 查询在服务端要 11~14s，没有提示会被当成卡死。
-        for plot in self._plots.values():
-            plot.clear()
-        if hasattr(self, "_curves"):
-            self._curves.clear()
+        self._clear_curves()
         if hasattr(self, "_data_map"):
             self._data_map.clear()
         self._last_payload = None
@@ -899,6 +896,28 @@ class HistoryPage(QScrollArea):
             tip.show()
 
     # ------------------------------------------------------------------ 渲染
+    def _clear_curves(self):
+        """只移除曲线（含淡化原始线），保留十字线等叠加物。
+
+        原先用 plot.clear()：它会连十字线/取值框一起清掉，悬停取值自第一次渲染起
+        就失效（pyqtgraph 实测：clear() 移除全部 item，包括 addItem 加进去的 InfiniteLine）。"""
+        for title, curves in getattr(self, "_curves", {}).items():
+            plot = self._plots.get(title)
+            if plot is None:
+                continue
+            for item, _c in curves.values():
+                plot.removeItem(item)
+        for title, raws in getattr(self, "_raw_curves", {}).items():
+            plot = self._plots.get(title)
+            if plot is None:
+                continue
+            for item in raws.values():
+                plot.removeItem(item)
+        if hasattr(self, "_curves"):
+            self._curves.clear()
+        if hasattr(self, "_raw_curves"):
+            self._raw_curves.clear()
+
     def _render(self, payload: dict):
         self._ensure_plots()
         self._error_label.clear()
@@ -909,16 +928,22 @@ class HistoryPage(QScrollArea):
         data = payload.get("keys", {})
         if not hasattr(self, "_curves"):
             self._curves = {}      # title -> {key: (PlotDataItem, color)}
+            self._raw_curves = {}  # title -> {key: PlotDataItem}（平滑时的淡化原始线）
             self._solo: dict[str, str | None] = {}
             self._hover: dict[str, str | None] = {}
         if not hasattr(self, "_data_map"):
             self._data_map = {}    # title -> {key: (ts, vs)}（十字线取值用）
         for (title, _, _), plot in zip(CHARTS, self._plots.values()):
-            plot.clear()
+            # 增量更新：曲线项复用并 setData，只对新增/消失/外观变化的曲线增删。
+            # 原先每次 plot.clear() 再重建全部 PlotDataItem（40 条曲线一次 105~170ms，
+            # 每秒刷新一次）；clear() 还会顺手清掉十字线等叠加物。
+            prev = self._curves.get(title, {})
+            prev_raw = self._raw_curves.setdefault(title, {})
             items = []
             curves: dict[str, tuple] = {}
             data_map: dict[str, tuple] = {}
             any_series = False
+            smooth = self._smooth > 0.005
             n_visible = len([x for x in self._keys_for_title(title)
                              if data.get(x) and self._series_visible(x)])
             for i, k in enumerate(self._keys_for_title(title)):
@@ -931,27 +956,52 @@ class HistoryPage(QScrollArea):
                 vs = [p[1] * scale for p in series]
                 data_map[k] = (ts, vs)
                 color = _PENS[i % len(_PENS)]     # 索引稳定：颜色不随勾选漂移
-                main_vs = self._ema(vs, self._smooth) if self._smooth > 0.005 else vs
-                if self._smooth > 0.005:          # 原始线淡化 + 平滑主线（TB 范式）
-                    c_raw = QColor(color)
-                    c_raw.setAlpha(60)
-                    plot.plot(ts, vs, pen=pg.mkPen(c_raw, width=1))
-                kwargs = {"pen": pg.mkPen(color, width=1.8)}
-                if n_visible <= 2:                # 单/双序列：曲线下渐变填充
-                    grad = QLinearGradient(0, 0, 0, 1)
-                    grad.setCoordinateMode(QLinearGradient.ObjectBoundingMode)
-                    c0 = QColor(color)
-                    c0.setAlpha(90)
-                    c1 = QColor(color)
-                    c1.setAlpha(0)
-                    grad.setColorAt(0.0, c0)
-                    grad.setColorAt(1.0, c1)
-                    kwargs.update(fillLevel=0, brush=QBrush(grad))
-                item = plot.plot(ts, main_vs, **kwargs)
+                main_vs = self._ema(vs, self._smooth) if smooth else vs
+                if smooth:                        # 原始线淡化 + 平滑主线（TB 范式）
+                    raw = prev_raw.get(k)
+                    if raw is None:
+                        c_raw = QColor(color)
+                        c_raw.setAlpha(60)
+                        raw = plot.plot(ts, vs, pen=pg.mkPen(c_raw, width=1))
+                        prev_raw[k] = raw
+                    else:
+                        raw.setData(ts, vs)
+                elif prev_raw.get(k) is not None:
+                    plot.removeItem(prev_raw.pop(k))
+                want_fill = n_visible <= 2         # 单/双序列：曲线下渐变填充
+                item = prev.get(k, (None, None))[0]
+                if item is not None and (getattr(item, "_gv_fill", False) != want_fill
+                                         or getattr(item, "_gv_pen", None) != color):
+                    plot.removeItem(item)          # 颜色/填充在创建时决定：变了就重建
+                    item = None
+                if item is None:
+                    kwargs = {"pen": pg.mkPen(color, width=1.8)}
+                    if want_fill:
+                        grad = QLinearGradient(0, 0, 0, 1)
+                        grad.setCoordinateMode(QLinearGradient.ObjectBoundingMode)
+                        c0 = QColor(color)
+                        c0.setAlpha(90)
+                        c1 = QColor(color)
+                        c1.setAlpha(0)
+                        grad.setColorAt(0.0, c0)
+                        grad.setColorAt(1.0, c1)
+                        kwargs.update(fillLevel=0, brush=QBrush(grad))
+                    item = plot.plot(ts, main_vs, **kwargs)
+                    item._gv_fill, item._gv_pen = want_fill, color
+                else:
+                    item.setData(ts, main_vs)
+                if smooth:
+                    raw.setZValue(item.zValue() - 1)   # 淡化原始线始终在主线之下
                 curves[k] = (item, color)
                 stats = ("当前 %.2f · 区间 %.2f ~ %.2f" % (vs[-1], min(vs), max(vs))
                          if vs else "")
                 items.append((k, _friendly(k), color, stats))
+            for k, (item, _c) in prev.items():    # 不再显示的曲线：移除
+                if k not in curves:
+                    plot.removeItem(item)
+            for k in list(prev_raw):
+                if k not in curves:
+                    plot.removeItem(prev_raw.pop(k))
             self._curves[title] = curves
             self._data_map[title] = data_map
             legend = self._legends[title]

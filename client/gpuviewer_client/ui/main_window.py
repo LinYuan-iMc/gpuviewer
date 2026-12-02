@@ -169,6 +169,7 @@ class MainWindow(QMainWindow):
         self.pages = QStackedWidget()
         self.page_overview = OverviewPage()
         self.page_overview.server_clicked.connect(self.open_server)
+        self._sync_overview_settings()
         self.page_detail = DetailPage()
         self.page_detail.history_requested.connect(self.show_history_page)
         self.page_history = HistoryPage(settings)
@@ -251,7 +252,6 @@ class MainWindow(QMainWindow):
                     return True, 12             # HTTOP
                 if y > h - border:
                     return True, 15             # HTBOTTOM
-        return super().nativeEvent(eventType, message)
         return super().nativeEvent(eventType, message)
 
     def showEvent(self, e):
@@ -347,15 +347,14 @@ class MainWindow(QMainWindow):
         self.banner.show()
 
     def update_snapshot(self, payload: dict):
-        import time as _t
-        self._last_poll_ts = _t.time()
+        self._last_poll_ts = time.time()
         servers = payload.get("servers", [])
         self._last_servers = servers
         self._refresh_sidebar(servers)
         offline = [s for s in servers if s["status"] == "offline"]
         if offline:
             parts = []
-            now = _t.time()
+            now = time.time()
             for s in offline:
                 age = now - (s.get("last_success_ts") or now)
                 parts.append("%s（最后数据 %d 分钟前）" % (
@@ -366,10 +365,9 @@ class MainWindow(QMainWindow):
         else:
             self.banner.hide()
         # 阈值状态由页面颜色呈现（红/黄），不再弹托盘气泡打扰（用户要求移除）
-        import time as _t
         self.daemon_label.setText(
             "守护进程 v%s · 在线 · 刷新 %ds 前 · %d 台服务器"
-            % (payload.get("version", "?"), int(_t.time() - self._last_poll_ts),
+            % (payload.get("version", "?"), int(time.time() - self._last_poll_ts),
                len(servers)))
         self.tray.tooltip_lines(self._tray_summary(servers))
         # 子页面更新钩子
@@ -460,12 +458,18 @@ class MainWindow(QMainWindow):
                 self.sidebar.setCurrentRow(row)   # 触发 _nav 装载详情
         self.pages.setCurrentIndex(1)
 
+    def _sync_overview_settings(self):
+        """总览页需要的设置由主窗下发：原先每张卡每次轮询都 new 一个 AppSettings()
+        去读注册表（N 台机器 × 1Hz 的无谓 I/O）。"""
+        self.page_overview._disk_warn_pct = self.settings.disk_warn_pct
+
     def show_settings(self):
         dlg = SettingsDialog(self.settings, self)
         # 结果对话框以设置对话框为父：在这个（模态的）设置对话框之上仍可见、可操作
         dlg.check_update_requested.connect(
             lambda: self.check_for_updates(manual=True, parent=dlg))
         if dlg.exec():                          # 保存（accepted）后热重启轮询
+            self._sync_overview_settings()
             self._restart_polling()
 
     # ---- 更新检查（第一档：只提醒 + 打开发布页，不做应用内下载与替换）----

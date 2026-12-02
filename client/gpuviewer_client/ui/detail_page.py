@@ -33,6 +33,7 @@ from gpuviewer_client.ui.widgets import (
     GpuTile,
     MiniBar,
     UsageBar,
+    _level_color,
     _restyle,
     _styled,
     section_title,
@@ -264,7 +265,6 @@ class DetailPage(QScrollArea):
         util_total = cpu.get("utilization_total")
         self.cpu_big.setText("%s%%" % ("--" if util_total is None
                                        else "%.1f" % util_total))
-        from gpuviewer_client.ui.widgets import _level_color
         _restyle(self.cpu_big,
             "color:%s; font-size:20pt; font-family:%s; font-weight:600;"
             "background:transparent"
@@ -337,7 +337,6 @@ class DetailPage(QScrollArea):
             pct = mem.get("used", 0) * 100.0 / mem["total"]
             self.mem_bar.set_value(pct)
             self.mem_pct.setText("%.1f%%" % pct)
-            from gpuviewer_client.ui.widgets import _level_color
             _restyle(self.mem_pct,
                 "color:%s; font-size:20pt; font-family:%s; font-weight:600;"
                 "background:transparent"

@@ -8,33 +8,6 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
 
 from gpuviewer_client.ui.theme import COLORS
 
-HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT = (10, 11, 12, 13, 14)
-HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT = (15, 16, 17)
-BORDER = 6
-
-
-def hit_test(x: int, y: int, w: int, h: int, caption_h: int) -> int:
-    """(窗口内局部坐标) → Windows 非客户区命中码（拖拽/八向缩放）。"""
-    if x < BORDER and y < BORDER:
-        return HTTOPLEFT
-    if x > w - BORDER and y < BORDER:
-        return HTTOPRIGHT
-    if x < BORDER and y > h - BORDER:
-        return HTBOTTOMLEFT
-    if x > w - BORDER and y > h - BORDER:
-        return HTBOTTOMRIGHT
-    if x < BORDER:
-        return HTLEFT
-    if x > w - BORDER:
-        return HTRIGHT
-    if y < BORDER:
-        return HTTOP
-    if y > h - BORDER:
-        return HTBOTTOM
-    if y < caption_h:
-        return 2   # HTCAPTION
-    return 1       # HTCLIENT
-
 
 def make_app_icon(size: int = 64) -> QIcon:
     """应用图标：蓝紫渐变圆角方 + 白色监控脉冲线（无字母，窗口/任务栏/托盘共用）。"""

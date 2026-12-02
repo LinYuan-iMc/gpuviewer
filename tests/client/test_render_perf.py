@@ -214,3 +214,37 @@ def test_standalone_page_keeps_rendering(qapp, make_settings, monkeypatch):
     page = HistoryPage(make_settings())
     page.show_history("l40", 1)
     assert page._last_payload is not None
+
+
+def test_render_keeps_crosshair_items(qapp, make_settings, monkeypatch):
+    """渲染只增删曲线，不得清掉十字线/取值框：原先 plot.clear() 连它们一起清掉，
+    悬停取值自第一次渲染起就失效。"""
+    stack, page = _stacked(qapp, make_settings, monkeypatch)
+    stack.setCurrentIndex(1)
+    qapp.processEvents()
+    page.show_history("l40", 1)
+    for title, plot in page._plots.items():
+        vline, tip = page._cross[title]
+        assert vline in plot.getPlotItem().items and tip in plot.getPlotItem().items, title
+    stack.close()
+
+
+def test_render_is_incremental(qapp, make_settings, monkeypatch):
+    """同样的序列再次渲染：复用曲线项只换数据；去掉一条序列才移除对应项。"""
+    stack, page = _stacked(qapp, make_settings, monkeypatch)
+    stack.setCurrentIndex(1)
+    qapp.processEvents()
+    page.show_history("l40", 1)
+    title = next(iter(page._plots))
+    before = {k: item for k, (item, _c) in page._curves[title].items()}
+    assert before
+    page._render(page._last_payload)                           # 同一份数据再渲染
+    after = {k: item for k, (item, _c) in page._curves[title].items()}
+    assert after == before, "曲线项被销毁重建——渲染不是增量的"
+    first_key = next(iter(after))
+    payload = {"server": "l40", "keys": {k: v for k, v in page._last_payload["keys"].items()
+                                         if k != first_key}}
+    page._render(payload)
+    assert first_key not in page._curves[title]
+    assert before[first_key] not in page._plots[title].getPlotItem().items
+    stack.close()
