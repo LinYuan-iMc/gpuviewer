@@ -22,6 +22,7 @@ def test_value_animation_is_frame_limited(qapp, monkeypatch):
     from gpuviewer_client.ui.widgets import UsageBar
 
     bar = UsageBar()
+    bar.show()                                   # 可见才动画（不可见时值直接到位）
     frames = []
     monkeypatch.setattr(bar, "update", lambda: frames.append(bar._disp))
     bar.set_value(80.0)
@@ -31,11 +32,41 @@ def test_value_animation_is_frame_limited(qapp, monkeypatch):
     assert frames == sorted(frames)
 
 
+def test_unchanged_value_does_not_restart_animation(qapp, monkeypatch):
+    """值没变（或变化小于显示精度）就不动：1s 轮询下 80 核机器多数指标每秒几乎不变，
+    原先无条件重启动画——15 个控件各 6 帧、每帧连带父卡重绘，是详情页每秒约 300 次
+    绘制、主线程卡顿 430ms 的来源。"""
+    from gpuviewer_client.ui.widgets import UsageBar
+
+    bar = UsageBar()
+    bar.show()
+    frames = []
+    monkeypatch.setattr(bar, "update", lambda: frames.append(bar._disp))
+    bar.set_value(80.0)
+    _pump(450)
+    n = len(frames)
+    bar.set_value(80.0)                          # 同值
+    bar.set_value(80.3)                          # 小于显示精度
+    _pump(450)
+    assert len(frames) == n, "值没变却又画了 %d 帧" % (len(frames) - n)
+    assert bar._disp == 80.3
+
+
+def test_hidden_widget_sets_value_without_animation(qapp):
+    """不可见（非当前页/最小化）时不起动画，值直接到位——下次可见时按当前值绘制。"""
+    from gpuviewer_client.ui.widgets import UsageBar
+
+    bar = UsageBar()
+    bar.set_value(80.0)
+    assert bar._disp == 80.0 and not bar._anim.isActive()
+
+
 def test_first_frame_is_immediate(qapp, monkeypatch):
     """set_value 后立即出第一帧（否则首个步长内还显示旧值，1s 轮询下会一直滞后）。"""
     from gpuviewer_client.ui.widgets import UsageBar
 
     bar = UsageBar()
+    bar.show()
     seen = []
     monkeypatch.setattr(bar, "update", lambda: seen.append(bar._disp))
     bar.set_value(100.0)
@@ -49,6 +80,7 @@ def test_animation_follows_rapid_updates(qapp, monkeypatch):
     from gpuviewer_client.ui.widgets import UsageBar
 
     bar = UsageBar()
+    bar.show()
     monkeypatch.setattr(bar, "update", lambda: None)
     bar.set_value(100.0)
     _pump(160)
@@ -67,6 +99,24 @@ def test_none_value_stops_animation(qapp):
     bar.set_value(None)
     _pump(400)
     assert bar._disp is None and not bar._anim.isActive()
+
+
+def test_dot_breathes_only_when_visible(qapp):
+    """状态点的呼吸定时器只在可见时运行：隐藏页面上的状态点原先照样每 66ms 触发一次
+    整窗合成请求（90s 内 1350 次），纯空转。"""
+    from gpuviewer_client.ui.widgets import Dot
+    from PySide6.QtWidgets import QVBoxLayout
+
+    d = Dot()
+    assert not d._timer.isActive()
+    host = QWidget()
+    QVBoxLayout(host).addWidget(d)
+    host.show()
+    qapp.processEvents()
+    assert d._timer.isActive()
+    host.hide()
+    qapp.processEvents()
+    assert not d._timer.isActive()
 
 
 # ---------------------------------------------------------------- 历史页渲染门控

@@ -124,6 +124,8 @@ def test_manage_servers_configured_opens_manager(win, monkeypatch):
 
 
 def test_setup_wizard_accept_restarts_polling(win, monkeypatch):
+    """向导保存后热重启轮询：旧线程若还卡在 HTTP 里，不得在主线程等它
+    （daemon 不可达——正是用户改地址的场景——时会冻结最长 3s），而是退休保活。"""
     order = []
 
     class FakeWizard:
@@ -141,6 +143,7 @@ def test_setup_wizard_accept_restarts_polling(win, monkeypatch):
         def __init__(self, settings):
             self.snapshot_ready = _Sig()
             self.error = _Sig()
+            self._running = False
 
         def stop(self):
             order.append("stop")
@@ -149,16 +152,60 @@ def test_setup_wizard_accept_restarts_polling(win, monkeypatch):
             order.append("wait")
 
         def isRunning(self):
-            return False
+            return self._running
+
+        def deleteLater(self):
+            order.append("deleteLater")
 
         def start(self):
+            self._running = True
             order.append("start")
 
     monkeypatch.setattr("gpuviewer_client.ui.main_window.SetupWizard", FakeWizard)
     monkeypatch.setattr("gpuviewer_client.ui.main_window.Poller", FakePoller)
-    win.start_polling()                          # 建第一个 FakePoller（记 1 次 start）
+    win.start_polling()                          # 第一个 FakePoller
+    old = win._poller
+    old._running = True                         # 旧线程卡在 HTTP 请求里（daemon 不可达）
     assert win.run_setup_wizard() is True
-    assert order == ["start", "stop", "wait", "start"]  # 向导保存后热重启顺序
+    assert order == ["start", "stop", "start"]  # 只 stop 不 wait，新线程立即启动
+    assert win._retired_pollers == [old]        # 旧线程保活到跑完，不会被运行中析构
+    assert win._poller is not old
+
+
+def test_restart_polling_reaps_finished_retired(win, monkeypatch):
+    """退休线程跑完后，下次重启时收掉（不无限累积）。"""
+
+    class _Sig:
+        def connect(self, f):
+            pass
+
+    class FakePoller:
+        deleted = []
+
+        def __init__(self, settings):
+            self.snapshot_ready = _Sig()
+            self.error = _Sig()
+
+        def stop(self):
+            pass
+
+        def wait(self, ms):
+            pass
+
+        def isRunning(self):
+            return False                         # 已经跑完
+
+        def deleteLater(self):
+            FakePoller.deleted.append(self)
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr("gpuviewer_client.ui.main_window.Poller", FakePoller)
+    finished_one = FakePoller(None)
+    win._retired_pollers = [finished_one]
+    win._restart_polling()
+    assert finished_one in FakePoller.deleted and finished_one not in win._retired_pollers
 
 
 def test_maybe_show_wizard_only_when_unconfigured(win, monkeypatch):

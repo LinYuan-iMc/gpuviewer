@@ -392,6 +392,10 @@ class SetupWizard(QDialog):
         if self._deploy_thread is not None and self._deploy_thread.isRunning():
             self._on_log("部署进行中：请先等待完成或点「取消部署」")
             return
-        if self._test_thread is not None and self._test_thread.isRunning():
-            self._test_thread.wait(4000)
+        t = self._test_thread
+        if t is not None and t.isRunning():
+            # 不在主线程等它：SSH 预检最长 12s，等会让关闭卡住。线程以本对话框为 parent、
+            # 对话框归主窗所有，不会在运行中被析构；跑完自行销毁。
+            t.finished.connect(t.deleteLater)
+            self._test_thread = None
         super().reject()

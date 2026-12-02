@@ -144,6 +144,7 @@ def test_gpu_proc_table_nvitop_columns(qapp, make_snapshot):
     # 旧载荷（无新字段）不炸，显示 --
     for k in ("cpu_pct", "host_mem_kb", "sm_pct", "mem_bw_pct"):
         snap["gpu_processes"][0].pop(k)
+    page._proc_t = 0.0                       # 进程集合未变时数值最多 2s 刷新一次：模拟已过间隔
     page.update_state({"id": "s", "name": "S", "status": "online",
                        "last_error": None, "last_success_ts": 1,
                        "snapshot": snap})
@@ -180,3 +181,31 @@ def test_gpu_table_scrollable_when_narrow(qapp, qtbot, make_snapshot):
     assert page.gpu_table.columnWidth(cmd_col) >= 300   # 命令列不被挤没
     assert page.gpu_table.horizontalScrollBar().maximum() > 100  # 可横向滚动
     page.hide()
+
+
+def test_proc_table_refresh_throttled_unless_process_set_changes(qapp, make_snapshot):
+    """进程表整表重绘约 20ms（详情页最贵的一笔）：仅数值变化时最多 2s 刷新一次，
+    进程增减立即反映。"""
+    from gpuviewer_client.ui.detail_page import DetailPage
+
+    snap = make_snapshot()
+    snap["gpu_processes"] = [{"pid": 1, "user": "u", "command": "c", "gpu_index": 0,
+                              "gpu_mem_mb": 1.0, "cpu_pct": 10.0}]
+
+    def st():
+        return {"id": "s", "name": "S", "status": "online", "last_error": None,
+                "last_success_ts": 1, "snapshot": snap}
+
+    page = DetailPage()
+    page.update_state(st())
+    cpu_col = 7
+    assert page.gpu_model.data(page.gpu_model.index(0, cpu_col)) == "10.0"
+    snap["gpu_processes"][0]["cpu_pct"] = 50.0
+    page.update_state(st())
+    assert page.gpu_model.data(page.gpu_model.index(0, cpu_col)) == "10.0"   # 2s 内不重绘
+    snap["gpu_processes"].append({"pid": 2, "user": "u", "command": "c", "gpu_index": 0})
+    page.update_state(st())
+    assert page.gpu_model.rowCount() == 2                                     # 进程增减立即
+    page._proc_t = 0.0
+    page.update_state(st())
+    assert page.gpu_model.data(page.gpu_model.index(0, cpu_col)) == "50.0"   # 过了间隔就刷新

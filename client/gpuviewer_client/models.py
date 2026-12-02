@@ -79,9 +79,8 @@ class ProcessTableModel(QAbstractTableModel):
             return
         changed = [i for i, (a, b) in enumerate(zip(self._rows, rows)) if a != b]
         self._rows = list(rows)
-        if changed:
-            self.dataChanged.emit(self.index(min(changed), 0),
-                                  self.index(max(changed), len(self._headers) - 1))
+        for i in changed:                     # 逐行通知：没变的行不重绘（原先通知 min..max 一整段）
+            self.dataChanged.emit(self.index(i, 0), self.index(i, len(self._headers) - 1))
 
 
 class AlertEngine:

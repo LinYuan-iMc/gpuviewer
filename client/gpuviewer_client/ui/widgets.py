@@ -28,6 +28,7 @@ from PySide6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
+    QPixmap,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -77,6 +78,13 @@ def _styled(w, color_key="text", px=12, mono=False, bold=False):
     return w
 
 
+def _restyle(w, css: str) -> None:
+    """按颜色档改样式，但只在样式真的变了时才 setStyleSheet：每次 setStyleSheet 都触发
+    StyleChange/PaletteChange 级联并让 Qt 重新解析 QSS，1s 轮询下同一档位反复设置纯属空转。"""
+    if w.styleSheet() != css:
+        w.setStyleSheet(css)
+
+
 def _rrect(rect: QRectF, radius: float) -> QPainterPath:
     path = QPainterPath()
     path.addRoundedRect(rect, radius, radius)
@@ -84,7 +92,12 @@ def _rrect(rect: QRectF, radius: float) -> QPainterPath:
 
 
 class GlassCard(QFrame):
-    """毛玻璃卡片：自绘大圆角表面 + 发丝边 + 悬浮态 + 柔和投影。"""
+    """毛玻璃卡片：自绘大圆角表面 + 发丝边 + 悬浮态 + 柔和投影。
+
+    表面渲染进缓存位图，尺寸或悬浮态变化时才重画：子控件（进度条、数值标签）
+    每次重绘都会连带父卡重画——半透明子控件需要父先把背景画出来——原先每一帧
+    都走抗锯齿双层投影路径（单次 0.4ms，是普通控件的几十倍），1s 轮询下详情页
+    一次刷新要重绘父卡 60 余次。"""
 
     def __init__(self, radius: float = RADIUS, hoverable: bool = True, parent=None):
         super().__init__(parent)
@@ -92,6 +105,8 @@ class GlassCard(QFrame):
         self._hoverable = hoverable
         self._hover = False
         self._shadow = 10            # 投影扩散半径（像素）
+        self._surf = None
+        self._surf_key = None
         if hoverable:
             self.setAttribute(Qt.WA_Hover, True)
 
@@ -107,25 +122,39 @@ class GlassCard(QFrame):
             self.update()
         super().leaveEvent(e)
 
+    def _surface(self) -> QPixmap:
+        key = (self.width(), self.height(), self._hover, self.devicePixelRatioF())
+        if self._surf_key != key:
+            dpr = key[3]
+            pm = QPixmap(max(1, int(self.width() * dpr)), max(1, int(self.height() * dpr)))
+            pm.setDevicePixelRatio(dpr)
+            pm.fill(Qt.transparent)
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.Antialiasing)
+            r = QRectF(0, 0, self.width(), self.height()).adjusted(0.5, 0.5, -0.5, -0.5)
+            inset = 2 + self._shadow
+            big = r.adjusted(-inset, -inset + 2, inset, inset + 2)
+            # 柔和投影：两层低 alpha 圆角矩形
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(0, 0, 0, 30))
+            p.drawPath(_rrect(big.translated(0, 3), self._radius + 8))
+            p.setBrush(QColor(0, 0, 0, 44))
+            p.drawPath(_rrect(big.translated(0, 2), self._radius + 5))
+            # 表面
+            p.setBrush(CARD_FILL_HOVER if self._hover else CARD_FILL)
+            p.drawPath(_rrect(r, self._radius))
+            # 发丝边（悬浮时点亮）
+            p.setPen(QPen(HAIRLINE_HOT if self._hover else HAIRLINE, 1))
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(_rrect(r, self._radius))
+            p.end()
+            self._surf, self._surf_key = pm, key
+        return self._surf
+
     def paintEvent(self, ev):
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        inset = 2 + self._shadow
-        big = r.adjusted(-inset, -inset + 2, inset, inset + 2)
-        # 柔和投影：两层低 alpha 圆角矩形
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(0, 0, 0, 30))
-        p.drawPath(_rrect(big.translated(0, 3), self._radius + 8))
-        p.setBrush(QColor(0, 0, 0, 44))
-        p.drawPath(_rrect(big.translated(0, 2), self._radius + 5))
-        # 表面
-        p.setBrush(CARD_FILL_HOVER if self._hover else CARD_FILL)
-        p.drawPath(_rrect(r, self._radius))
-        # 发丝边（悬浮时点亮）
-        p.setPen(QPen(HAIRLINE_HOT if self._hover else HAIRLINE, 1))
-        p.setBrush(Qt.NoBrush)
-        p.drawPath(_rrect(r, self._radius))
+        p.drawPixmap(0, 0, self._surface())
+        p.end()
         super().paintEvent(ev)
 
 
@@ -141,6 +170,7 @@ class _Anim:
 
     _ANIM_MS = 300
     _ANIM_STEP_MS = 50
+    _ANIM_EPS = 0.5        # 变化小于半个百分点不值得动一帧（进度条/环形仪表的显示精度）
 
     def _anim_init(self):
         self._disp = 0.0
@@ -154,11 +184,22 @@ class _Anim:
     def _anim_to(self, target):
         if target is None:
             self._anim.stop()
-            self._disp = None
+            self._disp = self._anim_target = None
             self.update()
             return
+        target = float(target)
+        if target == self._anim_target and (self._anim.isActive() or self._disp == target):
+            return                                  # 没变，或正在朝它去
+        if self._anim_target is not None and abs(self._anim_target - target) < self._ANIM_EPS:
+            self._anim.stop()                       # 变化小于显示精度：直接到位，不跑 6 帧
+            self._disp = self._anim_target = target
+            return
+        if not self.isVisible():                    # 非当前页/最小化：不动画，值到位即可
+            self._anim.stop()
+            self._disp = self._anim_target = target
+            return
         self._anim_from = 0.0 if self._disp is None else float(self._disp)
-        self._anim_target = float(target)
+        self._anim_target = target
         self._anim_t0 = time.monotonic()
         self._anim.stop()
         # 首帧立即出且恰为起点值（不走按耗时插值：高精度时钟下那一瞬间的
@@ -179,7 +220,10 @@ class _Anim:
 
 
 class Dot(QWidget):
-    """状态点：在线（normal）时呼吸微光。"""
+    """状态点：在线（normal）时呼吸微光。
+
+    定时器只在可见时运行：总览/详情页各有状态点，页面不可见时原先照样每 66ms
+    一次 update——90s 内 1350 次整窗合成请求纯属空转（用户在看别的页）。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -187,16 +231,23 @@ class Dot(QWidget):
         self._color = QColor(COLORS["offline"])
         self._phase = 0.0
         self._timer = QTimer(self)
-        self._timer.setInterval(66)          # ~15fps 呼吸
+        self._timer.setInterval(100)          # ~10fps：慢速呼吸在 10fps 下看不出差别
         self._timer.timeout.connect(self._tick)
+
+    def showEvent(self, e):
         self._timer.start()
+        super().showEvent(e)
+
+    def hideEvent(self, e):
+        self._timer.stop()
+        super().hideEvent(e)
 
     def _is_normal(self):
         return self._color.name().lower() == QColor(COLORS["normal"]).name()
 
     def _tick(self):
-        self._phase = (self._phase + 0.08) % 1.0
-        if self._is_normal() or self._phase < 0.08:
+        self._phase = (self._phase + 0.12) % 1.0
+        if self._is_normal() or self._phase < 0.12:
             self.update()
 
     def set_color(self, name: str):
@@ -289,9 +340,20 @@ class CoreBar(QWidget):
         self._pct = 0.0
         self.setFixedSize(6, 26)
 
+    @staticmethod
+    def _visual(pct):
+        """决定像素的量：填充高度（1 像素 ≈ 3.8 个百分点）+ 颜色档（85/95）。"""
+        if pct is None:
+            return None
+        return int(pct * 26 / 100 + 0.5), pct >= 85.0, pct >= 95.0
+
     def set_value(self, pct):
-        self._pct = None if pct is None else max(0.0, min(100.0, pct))
-        self.update()
+        new = None if pct is None else max(0.0, min(100.0, pct))
+        same = self._visual(new) == self._visual(self._pct)
+        self._pct = new
+        # 每核数值每秒都在抖，但落进同一像素/颜色档时画面不变——80 核原先每秒无条件重绘 80 次
+        if not same:
+            self.update()
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -577,13 +639,13 @@ class GpuTile(GlassCard):
             g.get("index", 0), (" · " + model) if model else ""))
         temp = g.get("temperature")
         self.temp_label.setText("%s℃" % ("--" if temp is None else "%.0f" % temp))
-        self.temp_label.setStyleSheet(
+        _restyle(self.temp_label,
             "color:%s; font-size:10pt; font-family:%s;background:transparent" % (
                 COLORS["error"] if (temp or 0) >= 85 else
                 (COLORS["warning"] if (temp or 0) >= 75 else COLORS["sub"]), MONO))
         util = g.get("utilization")
         self.util_label.setText("%s%%" % ("--" if util is None else "%.0f" % util))
-        self.util_label.setStyleSheet(
+        _restyle(self.util_label,
             "color:%s; font-size:17pt; font-family:%s; font-weight:600;"
             "background:transparent" % (
                 _level_color(util, 85.0, 95.0).name(), MONO))
@@ -669,13 +731,13 @@ class GpuChip(QWidget):
         self.name_label.setText("GPU%d" % g.get("index", 0))
         temp = g.get("temperature")
         self.temp_label.setText("" if temp is None else "%.0f°" % temp)
-        self.temp_label.setStyleSheet(
+        _restyle(self.temp_label,
             "color:%s; font-size:9pt; font-family:%s;background:transparent" % (
                 COLORS["error"] if (temp or 0) >= 85 else
                 (COLORS["warning"] if (temp or 0) >= 75 else COLORS["sub"]), MONO))
         util = g.get("utilization")
         self.util_label.setText("%s%%" % ("--" if util is None else "%.0f" % util))
-        self.util_label.setStyleSheet(
+        _restyle(self.util_label,
             "color:%s; font-size:13pt; font-family:%s; font-weight:600;"
             "background:transparent" % (
                 _level_color(util, 85.0, 95.0).name(), MONO))

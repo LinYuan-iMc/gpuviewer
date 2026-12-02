@@ -54,8 +54,9 @@ def test_main_window_settings_button(qapp, monkeypatch, client_payload, make_set
     w.shutdown()
 
 
-def test_settings_restart_waits_full_http_timeout(qapp, monkeypatch, make_settings):
-    """I1：热重启等待须 ≥ Poller 的 HTTP timeout 3s（与 shutdown 一致取 4s）。"""
+def test_settings_restart_does_not_block_on_old_poller(qapp, monkeypatch, make_settings):
+    """保存设置后热重启轮询：旧 Poller 若卡在 HTTP 里（daemon 不可达——正是改地址的场景），
+    主线程不得等它（原先 wait(4000) 让界面冻结最长 3~4s），而是退休保活、新线程立即启动。"""
     import gpuviewer_client.ui.main_window as mw
     s = make_settings()
     s.save()
@@ -70,9 +71,10 @@ def test_settings_restart_waits_full_http_timeout(qapp, monkeypatch, make_settin
         error = _Sig()
 
         def __init__(self, settings):
-            pass
+            self.running = False
 
         def start(self):
+            self.running = True
             calls.append("start")
 
         def stop(self):
@@ -83,7 +85,7 @@ def test_settings_restart_waits_full_http_timeout(qapp, monkeypatch, make_settin
             return True
 
         def isRunning(self):
-            return False
+            return self.running                # start 之后即"卡在 HTTP 请求里"
 
     class FakeDialog:
         check_update_requested = _Sig()           # 主窗会连接「检查更新」请求信号
@@ -98,7 +100,9 @@ def test_settings_restart_waits_full_http_timeout(qapp, monkeypatch, make_settin
     monkeypatch.setattr(mw, "SettingsDialog", FakeDialog)
     w = mw.MainWindow(s)
     w.start_polling()
+    old = w._poller
     w.show_settings()
-    assert ("wait", 4000) in calls
-    assert calls.index("stop") < calls.index(("wait", 4000)) < calls.index("start", 1)
+    assert not [c for c in calls if isinstance(c, tuple)], "主线程等待了旧轮询线程: %s" % calls
+    assert calls == ["start", "stop", "start"]
+    assert w._retired_pollers == [old]        # 旧线程保活到跑完
     w.shutdown()

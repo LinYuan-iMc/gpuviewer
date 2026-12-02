@@ -7,6 +7,8 @@
   4. 系统带（三面板横排）：CPU(环+负载+每核阵) | 内存(+Swap) | 磁盘+网络(逐行条)
   5. TOP 进程双表并排（CPU | 内存），高度=10 行全显
 """
+import time
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QGridLayout,
@@ -30,6 +32,7 @@ from gpuviewer_client.ui.widgets import (
     GpuTile,
     MiniBar,
     UsageBar,
+    _restyle,
     _styled,
     section_title,
 )
@@ -73,9 +76,12 @@ class _Panel(GlassCard):
 
 class DetailPage(QScrollArea):
     history_requested = Signal()
+    _PROC_REFRESH_S = 2.0            # 进程表"仅数值变化"时的最短刷新间隔
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._proc_key = None        # 上次进表的 pid 列表：变了（进程增减）立即刷新
+        self._proc_t = 0.0
         # ---- 头行 ----
         self.dot = Dot()
         self.host_label = _styled(QLabel(""), "text", 15, bold=True)
@@ -249,7 +255,7 @@ class DetailPage(QScrollArea):
         self.cpu_big.setText("%s%%" % ("--" if util_total is None
                                        else "%.1f" % util_total))
         from gpuviewer_client.ui.widgets import _level_color
-        self.cpu_big.setStyleSheet(
+        _restyle(self.cpu_big,
             "color:%s; font-size:20pt; font-family:%s; font-weight:600;"
             "background:transparent"
             % (_level_color(util_total, 80.0, 95.0).name(), "Consolas"))
@@ -295,8 +301,14 @@ class DetailPage(QScrollArea):
                     "--" if rss is None else "%.1fG" % (rss / 2 ** 20),
                     p.get("elapsed", ""), p["command"])
 
-        self.gpu_model.set_rows([_row(p) for p in procs])
-        self.gpu_table.setMinimumHeight(30 + 22 * max(3, min(len(procs), 14)))
+        # 进程表整表重绘是详情页最贵的一笔（QSS 单元格约 20ms/次）：进程集合变化时立即
+        # 刷新；仅数值变化时最多每 _PROC_REFRESH_S 刷新一次——CPU%/SM% 晚一秒显示无感。
+        key = [p["pid"] for p in procs]
+        now = time.monotonic()
+        if key != self._proc_key or now - self._proc_t >= self._PROC_REFRESH_S:
+            self.gpu_model.set_rows([_row(p) for p in procs])
+            self.gpu_table.setMinimumHeight(30 + 22 * max(3, min(len(procs), 14)))
+            self._proc_key, self._proc_t = key, now
 
         # 每核阵（80 核 → 40 列 × 2 行）
         per_core = cpu.get("utilization_per_core", [])
@@ -316,7 +328,7 @@ class DetailPage(QScrollArea):
             self.mem_bar.set_value(pct)
             self.mem_pct.setText("%.1f%%" % pct)
             from gpuviewer_client.ui.widgets import _level_color
-            self.mem_pct.setStyleSheet(
+            _restyle(self.mem_pct,
                 "color:%s; font-size:20pt; font-family:%s; font-weight:600;"
                 "background:transparent"
                 % (_level_color(pct).name(), "Consolas"))

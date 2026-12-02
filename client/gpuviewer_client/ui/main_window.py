@@ -196,6 +196,7 @@ class MainWindow(QMainWindow):
         self.sidebar.currentRowChanged.connect(self._nav)
 
         self._poller = None
+        self._retired_pollers = []          # 换地址后退休的旧轮询线程：跑完才能销毁，见 _restart_polling
         # 更新检查的状态：线程归主窗所有（见 check_for_updates）
         self._update_thread = None
         self._update_result = None          # 最近一次检查结果，侧栏提示点击时展示
@@ -544,10 +545,19 @@ class MainWindow(QMainWindow):
         self.check_for_updates(manual=False)
 
     def _restart_polling(self):
-        if self._poller:
-            self._poller.stop()
-            self._poller.wait(4000)             # ≥ Poller HTTP timeout 3s，防丢线程引用
-            self._poller = None
+        """换地址/token 后重启轮询。旧 Poller 可能正卡在 HTTP 请求里（最长 3s）——
+        不能在主线程等它：daemon 不可达时（正是用户改地址的场景）界面会冻结数秒。
+        与历史页同一套路：退休保活，跑完再销毁；shutdown 时统一收。"""
+        old, self._poller = self._poller, None
+        if old is not None:
+            old.stop()
+            if old.isRunning():
+                self._retired_pollers.append(old)
+            else:
+                old.deleteLater()
+        for t in [t for t in self._retired_pollers if not t.isRunning()]:
+            self._retired_pollers.remove(t)
+            t.deleteLater()
         self.start_polling()
 
     def manage_servers(self):
@@ -571,16 +581,18 @@ class MainWindow(QMainWindow):
 
     def shutdown(self):
         self._auto_update_timer.stop()
+        # 先收托盘图标：后面的等待可能持续数秒，否则窗口已关而托盘图标还挂着
+        self.tray.icon.hide()
         if self._poller:
             self._poller.stop()
             self._poller.wait(4000)
+        for t in self._retired_pollers:         # 退休的旧轮询（HTTP 超时 3s 内结束）
+            t.wait(4000)
+        self._retired_pollers.clear()
         # 更新检查若还在途，等它结束（请求自带 5s 超时）：带着运行中的线程销毁主窗会触发 Qt abort
         t = self._update_thread
         if t is not None and t.isRunning():
             t.wait(8000)
-        # 先收托盘图标再等历史查询：后者可能要等到在途的 7d 查询结束（~十余秒），
-        # 否则窗口已关而托盘图标还挂着，像"退不干净"。
-        self.tray.icon.hide()
         self.page_history.shutdown()
 
     def changeEvent(self, event):
