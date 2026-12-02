@@ -130,8 +130,15 @@ class StuckFetcher:
         return True
 
 
-def test_new_fetch_reaps_inflight_fetcher(monkeypatch, page):
-    """C1：发起第二个不同键请求前，必须先断信号并 wait 收掉在途 fetcher。"""
+def test_new_fetch_retires_inflight_fetcher_without_waiting(monkeypatch, page):
+    """C1（2026-12-01 改版）：发起第二个不同键请求时让出在途 fetcher。
+
+    原契约是"先断信号并 wait 收掉"——为防丢弃线程而引入，却让每次切换都在
+    主线程上同步等旧查询（7d 查询服务端 11~14s），实测 UI 冻结 4~6s。新契约：
+    - 绝不在主线程上 wait（切换必须立即返回）
+    - 不断信号：旧查询的结果仍要入缓存
+    - 旧 fetcher 转入 _retired 保活直到自己结束（丢弃运行中的 QThread = Qt abort）
+    """
     import gpuviewer_client.ui.history_page as hp
     stuck = StuckFetcher()
     box = {"stuck": stuck}
@@ -144,9 +151,10 @@ def test_new_fetch_reaps_inflight_fetcher(monkeypatch, page):
 
     monkeypatch.setattr(hp, "HistoryFetcher", factory)
     page.show_history("l40", 1)               # 第一个卡住在途
-    page.show_history("a100", 1)              # 第二个：先收尸再新建
-    assert stuck.waited == 1                  # 对旧 fetcher 调用过 wait
-    assert stuck.done._f is None              # 且 done/failed 信号已断开
+    page.show_history("a100", 1)              # 第二个：让出旧的、立即发起新的
+    assert stuck.waited == 0                  # 主线程上不等旧 fetcher
+    assert stuck.done._f is not None          # 信号未断：结果仍会入缓存
+    assert stuck in page._retired and page._fetching is not stuck
     assert page._cache.get(("a100", 1)) is not None   # 新请求正常完成
 
 
@@ -592,94 +600,194 @@ def test_history_curves_not_view_clipped(qapp):
 # Windows 快速失败 0xC0000409；Linux 被 SIGABRT 终止 → -6 → 0xFFFFFFFA。
 ABORT_EXIT_CODES = frozenset({0xC0000409, 0xFFFFFFFA})
 
+_SLOW_FETCH_PAGE = r"""
+    import sys, time
+    sys.path.insert(0, %(client)r)
+    from PySide6.QtCore import QThread, Signal
+    from PySide6.QtWidgets import QApplication
+    app = QApplication([])
 
-def _thread_lifetime_outcome(mode):
-    """在子进程里对真实 HistoryPage 执行"慢查询未完成就切换"，
-    返回子进程退出码。崩溃会杀掉整个进程，所以必须隔离子进程验证。
-    mode: "fixed"=当前实现；"legacy"=用旧式丢弃逻辑替换 _reap_fetcher。"""
+    class SlowFetcher(QThread):
+        done = Signal(object)
+        failed = Signal(str)
+        def __init__(self, base, token, sid, keys, t_from, t_to, max_points=500):
+            super().__init__()
+        def run(self):
+            time.sleep(4)              # 模拟 7d 查询（线上 11~14s，此处按比例缩短）
+
+    import logging
+    logging.disable(logging.CRITICAL)
+    import gpuviewer_client.ui.history_page as hp
+    hp.HistoryFetcher = SlowFetcher
+    if %(legacy)r:
+        # 旧行为：切换时在主线程同步等旧查询，等不到就把线程引用丢掉
+        def legacy_retire(self):
+            f, self._fetching = self._fetching, None
+            if f is None or not f.isRunning():
+                return
+            f.wait(600)
+        hp.HistoryPage._retire_inflight = legacy_retire
+
+    class S:
+        base_url, token = "http://x", "t"
+    page = hp.HistoryPage(S())
+    page.show_history("l40", 168.0)            # 发起慢查询
+    app.processEvents()
+    t0 = time.perf_counter()
+    page.show_history("rtx4090", 168.0)        # 未完成就切换（侧栏换服务器即触发此调用）
+    blocked = time.perf_counter() - t0
+    print("BLOCKED=%%.3f" %% blocked)           # 这段时间 UI 完全无响应
+    sys.stdout.flush()
+    app.processEvents()
+    %(extra)s
+    end = time.time() + 9
+    while time.time() < end:                   # 跑事件循环，等线程结束
+        app.processEvents()
+        time.sleep(0.05)
+"""
+
+_SHUTDOWN_EXTRA = """
+    page.shutdown()                            # 慢查询仍在运行时用户直接关窗口
+    assert not page._retired, "shutdown 后退休名单应已清空"
+    print("SHUTDOWN_RETURNED")
+    sys.stdout.flush()
+"""
+
+
+def _switch_outcome(mode):
+    """在子进程里对真实 HistoryPage 执行"慢查询未完成就切换"。
+    崩溃会杀掉整个进程，所以必须隔离子进程验证。返回：
+      code    子进程退出码（无符号 32 位）
+      output  stdout+stderr
+      blocked 第二次 show_history() 调用阻塞主线程的秒数（即 UI 冻结时长）
+    mode: "fixed"=当前实现；"legacy"=旧行为（同步等待后丢弃线程）；"shutdown"=切换后直接关窗口。
+    """
+    import os
+    import re
     import subprocess
     import sys
-    import textwrap
-    code = textwrap.dedent(r"""
-        import sys, time
-        sys.path.insert(0, %(client)r)
-        from PySide6.QtCore import QThread, QTimer, QCoreApplication
-        from PySide6.QtWidgets import QApplication
-        app = QApplication([])
-
-        from PySide6.QtCore import Signal
-
-        class SlowFetcher(QThread):
-            done = Signal(object)
-            failed = Signal(str)
-            def __init__(self, base, token, sid, keys, t_from, t_to, max_points=500):
-                super().__init__()
-                self.key = (sid, (t_to - t_from) / 3600.0)
-            def run(self):
-                time.sleep(4)              # 模拟 7d 查询：远超同步等待上限
-
-        import gpuviewer_client.ui.history_page as hp
-        hp.HistoryFetcher = SlowFetcher
-        if %(legacy)r:
-            def legacy_reap(self):
-                f, self._fetching = self._fetching, None
-                if f is None or not f.isRunning():
-                    return
-                f.wait(300)                # 等不到 → 丢弃（旧行为）
-            hp.HistoryPage._reap_fetcher = legacy_reap
-            hp.HistoryPage._WAIT_MS = 300
-
-        class S:
-            base_url, token = "http://x", "t"
-        page = hp.HistoryPage(S())
-        page.show_history("l40", 168.0)        # 发起慢查询
-        app.processEvents()
-        page.show_history("rtx4090", 168.0)    # 未完成就切换 → 触发 _reap_fetcher
-        app.processEvents()
-        if %(shutdown_early)r:
-            # 慢查询此刻仍在运行、已转入退休名单；模拟"用户直接关窗口"。
-            # shutdown() 必须等它真正结束——否则随后的进程收尾会析构运行中的
-            # QThread → abort（退出瞬间闪退）。这里会阻塞到线程睡完（~4s）。
-            page.shutdown()
-            assert not page._retired, "shutdown 后退休名单应已清空"
-            print("SHUTDOWN_RETURNED")
-            import sys as _s; _s.stdout.flush()
-        end = time.time() + 9
-        while time.time() < end:               # 跑事件循环，等线程结束
-            app.processEvents()
-            time.sleep(0.05)
-    """ % {"client": str(__import__("pathlib").Path(__file__).resolve().parents[2] / "client"),
-           "legacy": mode == "legacy", "shutdown_early": mode == "shutdown"})
-    import os
     import tempfile
+    import textwrap
+    code = _SLOW_FETCH_PAGE % {
+        "client": str(__import__("pathlib").Path(__file__).resolve().parents[2] / "client"),
+        "legacy": mode == "legacy",
+        "extra": _SHUTDOWN_EXTRA if mode == "shutdown" else "",
+    }
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
-        f.write(code)
+        f.write(textwrap.dedent(code))
         path = f.name
     try:
         p = subprocess.run([sys.executable, path], capture_output=True, text=True, timeout=120)
-        return (p.returncode & 0xFFFFFFFF), p.stderr + "|STDOUT|" + p.stdout
     finally:
         os.unlink(path)
+    m = re.search(r"BLOCKED=([0-9.]+)", p.stdout)
+    return {"code": p.returncode & 0xFFFFFFFF, "output": p.stdout + "|STDERR|" + p.stderr,
+            "blocked": float(m.group(1)) if m else None}
+
+
+def test_switch_during_fetch_does_not_freeze_ui_and_survives():
+    """回归（2026-12-01 用户反馈"切换页面极其卡顿" + 同日闪退）：
+    历史查询进行中切换服务器，原先在主线程同步等待旧查询（上限 6s）——
+    实测每次切换冻结 4~6s，等不到再丢弃线程 → Qt abort。现在切换必须立即返回，
+    且进程正常退出。"""
+    r = _switch_outcome("fixed")
+    assert r["code"] == 0, "客户端崩溃 0x%08X\n%s" % (r["code"], r["output"][-600:])
+    assert r["blocked"] is not None, "未测到切换耗时\n" + r["output"][-300:]
+    assert r["blocked"] < 0.4, "切换时 UI 冻结 %.0fms" % (r["blocked"] * 1000)
+
+
+def test_legacy_wait_then_discard_reproduces_freeze_and_crash():
+    """对照：旧逻辑确实既卡死又崩溃——证明上面的回归测试有效，不是假绿。"""
+    r = _switch_outcome("legacy")
+    assert r["blocked"] is not None and r["blocked"] >= 0.55, (
+        "旧行为应冻结约 600ms，实测 %s" % r["blocked"])
+    assert r["code"] in ABORT_EXIT_CODES, "期望旧逻辑被 Qt abort，实际 0x%08X" % r["code"]
 
 
 def test_shutdown_waits_for_retired_fetchers():
-    """慢查询转入退休名单后用户直接关窗口：shutdown() 必须等它结束再返回，
-    进程干净退出（否则退出瞬间析构运行中的 QThread → 闪退）。"""
-    code, out = _thread_lifetime_outcome("shutdown")
-    assert code == 0, "关闭时崩溃 0x%08X\n%s" % (code, out[-600:])
-    assert "SHUTDOWN_RETURNED" in out, out[-600:]     # 确实走到了 shutdown 之后
+    """慢查询进行中用户直接关窗口：shutdown() 必须等它结束再返回，进程干净退出
+    （否则退出瞬间析构运行中的 QThread → 闪退）。"""
+    r = _switch_outcome("shutdown")
+    assert r["code"] == 0, "关闭时崩溃 0x%08X\n%s" % (r["code"], r["output"][-600:])
+    assert "SHUTDOWN_RETURNED" in r["output"], r["output"][-600:]
 
 
-def test_slow_fetcher_not_destroyed_while_running():
-    """回归（2026-11-25 / 12-01 两次闪退，Windows 事件 0xC0000409 @ Qt6Core）：
-    7d 历史查询耗时超过 _reap_fetcher 的同步等待上限时，仍在运行的 QThread
-    被丢弃 → Qt qFatal → abort。修复后子进程必须正常退出。"""
-    code, err = _thread_lifetime_outcome("fixed")
-    assert code == 0, "客户端因 QThread 被运行中析构而崩溃 (0x%08X)\n%s" % (code, err[-600:])
+# ---------------------------------------------------------------- 在途状态下的切换行为
+class _PendingFetcher:
+    """永不自动完成的 fetcher 替身（无 wait 方法：若实现在主线程上等它即报错）。"""
+    def __init__(self, base, token, sid, keys, t_from, t_to, max_points=500):
+        self.done = FakeSignal()
+        self.failed = FakeSignal()
+        self.key = None
+
+    def start(self):
+        pass
+
+    def isRunning(self):
+        return True
 
 
-def test_legacy_discard_reproduces_the_crash():
-    """对照：旧的"等不到就丢弃"逻辑确实会崩——证明上面的回归测试有效，
-    不是无论如何都通过的假绿。"""
-    code, _ = _thread_lifetime_outcome("legacy")
-    assert code in ABORT_EXIT_CODES, "期望旧逻辑被 Qt abort，实际 0x%08X" % code
+def _pending_factory(monkeypatch):
+    import gpuviewer_client.ui.history_page as hp
+    created = []
+
+    def factory(*a, **k):
+        created.append(_PendingFetcher(*a, **k))
+        return created[-1]
+
+    monkeypatch.setattr(hp, "HistoryFetcher", factory)
+    return created
+
+
+def test_rapid_switch_does_not_duplicate_in_flight_fetch(monkeypatch, page):
+    """A→B→A 快速切换：A 的查询仍在途，切回 A 不得重复发起（7d 查询服务端要 14s）。"""
+    created = _pending_factory(monkeypatch)
+    page.show_history("l40", 1)
+    page.show_history("rtx4090", 1)
+    page.show_history("l40", 1)
+    assert len(created) == 2
+
+
+def test_stale_result_is_cached_and_rendered_when_switching_back(monkeypatch, page):
+    """已让出的旧查询完成后：结果照常入缓存（不浪费），当前页不被它渲染；
+    切回去时直接命中缓存，不再发请求。"""
+    created = _pending_factory(monkeypatch)
+    page.show_history("l40", 1)                 # A 在途
+    page.show_history("rtx4090", 1)             # 切到 B（A 让出但继续跑）
+    created[0].done.emit({"keys": {}})          # A 完成：当前页是 B，不该渲染 A
+    assert page._last_payload is None
+    n = len(created)
+    page.show_history("l40", 1)                 # 切回 A：命中缓存
+    assert len(created) == n
+    assert page._last_payload == {"keys": {}}
+
+
+def test_stale_failure_does_not_pollute_current_page(monkeypatch, page):
+    """已切走的旧查询失败：不得在当前页弹错误；当前查询失败才弹。"""
+    created = _pending_factory(monkeypatch)
+    page.show_history("l40", 1)
+    page.show_history("rtx4090", 1)
+    created[1].done.emit({"keys": {}})          # 当前查询成功 → 无错误提示
+    assert page._error_label.isHidden()
+    created[0].failed.emit("stale boom")        # 旧查询失败
+    assert page._error_label.isHidden(), "旧查询的失败污染了当前页"
+    page.show_history("Pro5000", 1)
+    created[2].failed.emit("fresh boom")        # 当前查询失败
+    assert "fresh boom" in page._error_label.text() and not page._error_label.isHidden()
+
+
+def test_switch_without_cache_clears_stale_curves_and_shows_loading(monkeypatch, page):
+    """切到没有缓存的服务器：屏上旧服务器的曲线必须清掉（否则留在新标题下冒充），
+    并显示"加载中…"（7d 查询要十余秒，无提示会被当成卡死）。"""
+    fetched = []
+    import gpuviewer_client.ui.history_page as hp
+    monkeypatch.setattr(hp, "HistoryFetcher", make_fetcher(fetched))
+    page.show_history("l40", 1)                 # 同步完成 → 已画出曲线
+    assert page._curves and page._error_label.isHidden()
+
+    monkeypatch.setattr(hp, "HistoryFetcher",
+                        lambda *a, **k: _PendingFetcher(*a, **k))
+    page.show_history("rtx4090", 1)             # 新查询悬而不决
+    assert not page._curves and page._last_payload is None
+    assert page._error_label.text() == "加载中…"
+    assert not page._error_label.isHidden()

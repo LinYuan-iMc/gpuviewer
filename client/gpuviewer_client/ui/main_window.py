@@ -454,8 +454,10 @@ class MainWindow(QMainWindow):
         if self._poller:
             self._poller.stop()
             self._poller.wait(4000)
-        self.page_history.shutdown()
+        # 先收托盘图标再等历史查询：后者可能要等到在途的 7d 查询结束（~十余秒），
+        # 否则窗口已关而托盘图标还挂着，像"退不干净"。
         self.tray.icon.hide()
+        self.page_history.shutdown()
 
     def changeEvent(self, event):
         super().changeEvent(event)

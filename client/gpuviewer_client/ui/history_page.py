@@ -302,6 +302,15 @@ class _LegendColumn(QWidget):
             self._lay.addWidget(row)
 
 
+def _thread_running(f) -> bool:
+    """fetcher 线程是否仍在运行。线程结束并被 deleteLater 销毁后，
+    isRunning() 抛 RuntimeError——按"未运行"处理。"""
+    try:
+        return bool(getattr(f, "isRunning", lambda: False)())
+    except RuntimeError:
+        return False
+
+
 class HistoryPage(QScrollArea):
     """页栈第三页：跟随侧栏当前服务器；范围按钮 + 七类趋势图（全 GPU）。"""
 
@@ -608,55 +617,64 @@ class HistoryPage(QScrollArea):
         if cached is not None:
             self._render(cached)
             return
-        if (self._fetching is not None
-                and getattr(self._fetching, "key", None) == key
-                and getattr(self._fetching, "isRunning", lambda: False)()):
-            return
-        self._reap_fetcher()                     # 串行化：先收掉在途 fetcher
+        if key in self._in_flight_keys():
+            return                              # 同一查询已在途（含已让出的旧 fetcher）
+        self._retire_inflight()                 # 不阻塞：旧查询后台继续，结果照常入缓存
+        self._prune_retired()
         now = time.time()
         f = HistoryFetcher(self._s.base_url, self._s.token, server_id,
                            self._keys(), now - hours * 3600, now, max_points=1800)
         f.key = key
         f.done.connect(lambda payload, k=key: self._on_done(k, payload))
-        f.failed.connect(self._on_fetch_failed)
+        f.failed.connect(lambda msg, k=key: self._on_fetch_failed(k, msg))
+        # 没有缓存可用：屏上的旧曲线是别的服务器/时间范围的数据，不能留在新标题
+        # 下冒充。清空并提示加载中——7d 查询在服务端要 11~14s，没有提示会被当成卡死。
+        for plot in self._plots.values():
+            plot.clear()
+        if hasattr(self, "_curves"):
+            self._curves.clear()
+        if hasattr(self, "_data_map"):
+            self._data_map.clear()
+        self._last_payload = None
+        self._error_label.setText("加载中…")
+        self._error_label.show()
         f.start()
         self._fetching = f
 
-    def _on_fetch_failed(self, msg: str):
+    def _on_fetch_failed(self, key, msg: str):
+        if key != (self._server_id, self._hours):
+            return                             # 已切走的旧查询失败：不污染当前页面
         self._error_label.setText("历史拉取失败：%s" % msg)
         self._error_label.show()
 
-    def _reap_fetcher(self):
-        """收掉在途 fetcher，保证同一时刻只有一条历史查询。
+    def _in_flight_keys(self) -> set:
+        """仍在运行的查询（当前 + 已让出的）各自的 key。以 isRunning 为准，
+        线程结束即自动出集，不靠回调记账——回调丢失也不会把某个 key 永久卡死。"""
+        return {f.key for f in (self._fetching, *self._retired)
+                if f is not None and _thread_running(f)}
 
-        绝不丢弃仍在运行的 QThread：Qt 对"运行中被析构的 QThread"直接
-        qFatal → abort（Windows 事件日志签名 Qt6Core.dll 0xC0000409）。
-        7d 查询在服务端要 11~14s，远超下方的同步等待——等不到的线程转入
-        _retired 保活，由其 finished 信号（排队回主线程）再清理。
+    def _retire_inflight(self):
+        """让出当前 fetcher：不阻塞、不断信号。
+
+        绝不在主线程上 wait()：7d 查询在服务端要 11~14s，原先这里的同步等待
+        （上限 6s）正是"切换页面卡死几秒"的直接来源（实测每次切换冻结 4~6s）。
+        也绝不丢弃仍在运行的 QThread——Qt 对其直接 qFatal → abort（两次闪退
+        的根因，Windows 事件 Qt6Core.dll 0xC0000409）。旧查询的结果仍会经
+        done 信号入缓存，用户切回去时直接命中。
         """
         f, self._fetching = self._fetching, None
-        if f is None or not getattr(f, "isRunning", lambda: False)():
+        if f is None or not _thread_running(f):
             return
-        for name in ("done", "failed"):
-            sig = getattr(f, name, None)
-            if sig is not None and hasattr(sig, "disconnect"):
-                try:
-                    sig.disconnect()
-                except (TypeError, RuntimeError):
-                    pass                 # 未连接任何槽 / C++ 对象已失效
-        if f.wait(6000):
-            return                       # 已在时限内结束：可安全丢弃
-        # 仍在运行：保活到自然结束。finished 是 QThread 自带信号，经队列连接
-        # 回到主线程执行删除——此时线程已停止，deleteLater 析构是安全的。
         self._retired.append(f)
-        f.finished.connect(lambda t=f: self._retire_done(t))
+        fin = getattr(f, "finished", None)
+        if fin is not None and hasattr(fin, "connect"):
+            # Qt 原生连接（信号→同对象的槽）：不产生 Python 闭包与引用环。
+            # 线程结束后由主循环延迟析构，此时线程确已停止。
+            fin.connect(f.deleteLater)
 
-    def _retire_done(self, f):
-        try:
-            self._retired.remove(f)
-        except ValueError:
-            pass
-        f.deleteLater()
+    def _prune_retired(self):
+        """剔除已结束（或已被 deleteLater 销毁）的旧 fetcher。"""
+        self._retired[:] = [f for f in self._retired if _thread_running(f)]
 
     def _on_done(self, key, payload: dict):
         self._cache.put(key, payload)
@@ -1014,9 +1032,11 @@ class HistoryPage(QScrollArea):
             ChartDetailDialog(title, series, self).exec()
 
     def shutdown(self):
-        self._reap_fetcher()
-        # 退休名单里可能还有未跑完的旧查询：主窗销毁会连带析构它们，而线程
+        self._retire_inflight()
+        self._prune_retired()
+        # 退休名单里剩的都是仍在运行的旧查询：主窗销毁会连带析构它们，而线程
         # 若仍在运行即触发 Qt abort（退出瞬间的闪退）。逐个等到真正结束。
+        # 此处阻塞是可接受的——事件循环已退出、窗口已不可见；且受请求超时约束。
         for f in list(self._retired):
             f.wait()
         self._retired.clear()
