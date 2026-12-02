@@ -10,6 +10,7 @@
 import time
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
@@ -49,14 +50,23 @@ def _table(model, stretch_col: int, cap_rows: int = 14) -> QTableView:
     t.setShowGrid(False)
     t.setSelectionBehavior(QTableView.SelectRows)
     t.setWordWrap(False)
-    # 命令列不用 Stretch：窄窗口下它会被挤到 0 宽且横向滚动条永不出现
-    # （Stretch 时列宽总和恒等于视口）。改 Interactive 固定初始宽 +
-    # 像素级横向滚动；超宽文本省略号，悬浮已支持显示全文。
-    t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-    t.horizontalHeader().setSectionResizeMode(stretch_col, QHeaderView.Interactive)
-    t.setColumnWidth(stretch_col, 340)
+    # 列宽一次定死（按表头文字 + 等宽字体 9 个字符），不用 ResizeToContents：自动列宽会在
+    # 每次 dataChanged 时同步重新测量全部单元格——1s 刷新下进程表每次刷新约 140ms（实测）。
+    # 命令列固定初始宽 + 像素级横向滚动；超宽文本省略号，悬浮已支持显示全文。
+    hdr = t.horizontalHeader()
+    hdr.setSectionResizeMode(QHeaderView.Interactive)
+    f = QFont("Consolas")
+    f.setPointSize(10)
+    fm = QFontMetrics(f)
+    for c in range(model.columnCount()):
+        if c == stretch_col:
+            hdr.setSectionResizeMode(c, QHeaderView.Interactive)
+            t.setColumnWidth(c, 340)
+            continue
+        text = str(model.headerData(c, Qt.Horizontal) or "")
+        t.setColumnWidth(c, max(fm.horizontalAdvance(text) + 28, fm.horizontalAdvance("0") * 9 + 16))
     t.setHorizontalScrollMode(QTableView.ScrollMode.ScrollPerPixel)
-    t.horizontalHeader().setFixedHeight(24)
+    hdr.setFixedHeight(24)
     t.verticalHeader().setDefaultSectionSize(22)
     t.setMinimumHeight(30 + 22 * cap_rows)
     t.setStyleSheet(

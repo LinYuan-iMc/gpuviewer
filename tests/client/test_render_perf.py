@@ -17,7 +17,7 @@ def _pump(ms):
 
 # ---------------------------------------------------------------- 数值动画限帧
 def test_value_animation_is_frame_limited(qapp, monkeypatch):
-    """一次 300ms 过渡的重绘帧数有上限（约 20fps → 不超过 8 帧；60fps 下约 18 帧），
+    """一次 300ms 过渡的重绘帧数有上限（16ms 一帧 → 约 18 帧，不超过 24），
     且终值精确到位、单调逼近。"""
     from gpuviewer_client.ui.widgets import UsageBar
 
@@ -28,7 +28,7 @@ def test_value_animation_is_frame_limited(qapp, monkeypatch):
     bar.set_value(80.0)
     _pump(450)
     assert bar._disp == 80.0
-    assert 2 <= len(frames) <= 8, "重绘 %d 帧——动画未被限帧" % len(frames)
+    assert 10 <= len(frames) <= 24, "重绘 %d 帧——动画帧率异常" % len(frames)
     assert frames == sorted(frames)
 
 

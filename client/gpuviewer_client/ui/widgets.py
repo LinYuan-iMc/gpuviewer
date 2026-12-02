@@ -161,15 +161,15 @@ class GlassCard(QFrame):
 class _Anim:
     """数值缓动混入：目标值立即生效（_pct），显示值 300ms OutCubic 追赶。
 
-    帧率刻意压到约 20fps（每 _ANIM_STEP_MS 一帧，共 6 帧）。原先用
-    QVariantAnimation，它跟着 Qt 动画驱动器的节拍走（约 60fps，18 帧）：
-    1s 轮询下数值每秒都变，等于每秒有 300ms 在以 60 帧重绘窗口，页面切换
-    后紧接着也是一整段动画帧——实测每次切换主线程要忙约 245ms，其中约
-    18 次整窗合成来自动画帧。进度条/环形仪表在 20fps 下观感无差别。
+    历史教训：QVariantAnimation 跟着 Qt 动画驱动器走（约 60fps），而当时动画在值没变
+    时也每秒重启，等于每秒有 300ms 在全速重绘窗口；于是先压到 20fps（6 帧），用户反馈
+    进度条动画"帧率有点低"。现在动画只在值真的变化时启动（_ANIM_EPS 去重）、不可见时
+    不跑、父卡表面已缓存，60fps 的额外开销很小（线上数据实测 90s 内 +0.65s），故回到
+    16ms 一帧（约 60fps，18 帧），步进感消失。
     """
 
     _ANIM_MS = 300
-    _ANIM_STEP_MS = 50
+    _ANIM_STEP_MS = 16
     _ANIM_EPS = 0.5        # 变化小于半个百分点不值得动一帧（进度条/环形仪表的显示精度）
 
     def _anim_init(self):
@@ -178,6 +178,7 @@ class _Anim:
         self._anim_target = 0.0
         self._anim_t0 = 0.0
         self._anim = QTimer(self)
+        self._anim.setTimerType(Qt.PreciseTimer)      # 16ms 步长需要精确定时器（粗定时器 15.6ms 粒度会抖）
         self._anim.setInterval(self._ANIM_STEP_MS)
         self._anim.timeout.connect(self._anim_tick)
 
