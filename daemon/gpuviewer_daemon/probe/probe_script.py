@@ -221,17 +221,28 @@ def _nvidia_launch(base, want_pmon=True):
 
 
 def _nvidia_collect(proc, timeout=6):
-    """收割预取的 Popen；失败回退空串（与旧路径的失败语义一致）。"""
+    """收割预取的 Popen → (文本, 是否超时)。proc 为 None（fixture 模式）→ (None, False)。
+
+    超时与其它失败一律 kill 并回退空串（与旧路径的失败语义一致）；超时单独标出，
+    让 collect() 能把它写进 errors 并停止等待其余 nvidia-smi。"""
     if proc is None:
-        return None
+        return None, False
     try:
-        return proc.communicate(timeout=timeout)[0].decode("utf-8", "replace")
+        return (proc.communicate(timeout=max(0.05, float(timeout)))[0]
+                .decode("utf-8", "replace"), False)
+    except subprocess.TimeoutExpired:
+        _kill(proc)
+        return "", True
     except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-        return ""
+        _kill(proc)
+        return "", False
+
+
+def _kill(proc):
+    try:
+        proc.kill()
+    except Exception:
+        pass
 
 
 def read_gpus(base="/proc", text=None):
@@ -490,6 +501,13 @@ def pmon_has_data(text):
 
 
 # ---------- 组装 ----------
+# 三路 nvidia-smi 共用的收割预算（秒）。拥挤机器上它们争同一把驱动锁、常常一起变慢：
+# 若各自等 6s 串行，最坏 18s，外层探针超时（10s）一到整份快照作废——连已经读好的
+# CPU/内存/网络一起丢，正是线上"采样断档"的直接根因。预算用完就放弃 GPU 部分，
+# 其余照常返回：errors 非空 → daemon 标 degraded，客户端仍能看到主机数据。
+NVIDIA_BUDGET_S = 4.0
+
+
 def collect(base="/proc", interval=0.2, top_n=10, want_pmon=True):
     errors = []
 
@@ -509,16 +527,26 @@ def collect(base="/proc", interval=0.2, top_n=10, want_pmon=True):
     # read_top 遍历全部 /proc/<pid>（高负载机上 0.5s），且不依赖 nvidia-smi
     # 的结果——必须放在收割之前与三路 nvidia-smi 重叠，否则白等一个窗口。
     top = safe(read_top, base, top_n) or ([], [])
-    g_text, a_text, pm_text = (_nvidia_collect(pg), _nvidia_collect(pp),
-                               _nvidia_collect(pm))
+    deadline = time.monotonic() + NVIDIA_BUDGET_S
+    nvidia_timeouts = []
+
+    def harvest(proc, what):
+        text, timed_out = _nvidia_collect(proc, deadline - time.monotonic())
+        if timed_out:
+            nvidia_timeouts.append(what)
+            errors.append("nvidia-smi %s: timeout" % what)
+        return text
+
+    g_text, a_text, pm_text = harvest(pg, "gpu"), harvest(pp, "apps"), harvest(pm, "pmon")
     gpus = safe(read_gpus, base, g_text)
     gprocs = safe(read_gpu_processes, base, gpus or [], a_text, pm_text)
     return {"ts": time.time(), "errors": errors,
             "host": host or {}, "cpu": cpu or {}, "memory": mem or {},
             "disks": disks or [], "gpus": gpus or [], "gpu_processes": gprocs or [],
             "net": net or [], "top_cpu": top[0], "top_mem": top[1],
-            # 供 daemon 判断 pmon 是否值得继续跑：本次是否执行 + 是否出了数据
-            "pmon_ran": pm is not None,
+            # 供 daemon 判断 pmon 是否值得继续跑：本次是否执行 + 是否出了数据。
+            # pmon 超时不算"跑了但没数据"——那会被当成驱动未开 accounting 而停跑 6 小时
+            "pmon_ran": pm is not None and "pmon" not in nvidia_timeouts,
             "pmon_ok": pmon_has_data(pm_text)}
 
 

@@ -1,4 +1,6 @@
 """守护进程 TOML 配置。读取用 tomllib(3.11+)/tomli，写回用针对本 schema 的极简序列化。"""
+import contextlib
+import os
 import sys
 from pathlib import Path
 
@@ -94,7 +96,26 @@ def dump_config(cfg: AppConfig) -> str:
     return "\n".join(lines)
 
 
-def save_config(path, cfg: AppConfig) -> None:
+def save_config(path, cfg: AppConfig, servers: list[ServerEntry] | None = None) -> None:
+    """原子写入：先写同目录临时文件（0600）再 os.replace。
+
+    直接 write_text 会先截断原文件——daemon 主机磁盘满时（ENOSPC）config.toml 会被写成
+    空文件，token 与全部服务器配置一起丢失，daemon 重启起不来。
+    servers 参数让调用方"先落盘成功、再改内存"：写盘失败时内存与文件不会分叉。
+    """
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(dump_config(cfg), encoding="utf-8")
+    to_write = cfg if servers is None else cfg.model_copy(update={"servers": servers})
+    data = dump_config(to_write).encode("utf-8")
+    tmp = p.with_name(p.name + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(str(tmp), str(p))
+    except BaseException:                           # 写一半或替换失败：原文件原样保留
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise

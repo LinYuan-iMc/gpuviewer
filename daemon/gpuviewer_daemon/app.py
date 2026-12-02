@@ -66,23 +66,27 @@ class Daemon:
     def db_size(self) -> int:
         return self.storage.db_size() if self.storage else 0
 
+    # CRUD 一律"先落盘成功、再改内存"：写盘失败（磁盘满等）时内存与文件不分叉，
+    # 调用方拿到 500 而不是"返回成功、重启后服务器又回来了"。
     async def add_server(self, entry: ServerEntry):
         if any(s.id == entry.id for s in self.config.servers):
             raise ValueError("duplicate server id: %s" % entry.id)
-        self.config.servers.append(entry)
-        save_config(self.config_path, self.config)
+        new = self.config.servers + [entry]
+        save_config(self.config_path, self.config, servers=new)
+        self.config.servers = new
         self.scheduler.add_server(entry)
 
     async def update_server(self, entry: ServerEntry):
         if not any(s.id == entry.id for s in self.config.servers):
             raise ValueError("no such server: %s" % entry.id)
-        self.config.servers = [entry if s.id == entry.id else s
-                               for s in self.config.servers]
-        save_config(self.config_path, self.config)
+        new = [entry if s.id == entry.id else s for s in self.config.servers]
+        save_config(self.config_path, self.config, servers=new)
+        self.config.servers = new
         self.scheduler.remove_server(entry.id)
         self.scheduler.add_server(entry)
 
     async def remove_server(self, server_id: str):
-        self.config.servers = [s for s in self.config.servers if s.id != server_id]
-        save_config(self.config_path, self.config)
+        new = [s for s in self.config.servers if s.id != server_id]
+        save_config(self.config_path, self.config, servers=new)
+        self.config.servers = new
         self.scheduler.remove_server(server_id)

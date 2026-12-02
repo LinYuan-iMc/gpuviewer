@@ -137,7 +137,7 @@ def test_nvidia_launch_fixture_mode(tmp_path):
         "0, T, GPU-x, 1, 2, 3, 4, 5, 6, 7, 8\n", encoding="utf-8")
     pg, pp, pm = probe._nvidia_launch(str(tmp_path))
     assert pg is None and pp is None and pm is None
-    assert probe._nvidia_collect(pg) is None
+    assert probe._nvidia_collect(pg) == (None, False)
 
 
 def test_gpu_processes_new_ps_fields(tmp_path):

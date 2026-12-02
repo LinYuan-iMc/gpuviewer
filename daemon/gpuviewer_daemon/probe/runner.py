@@ -2,6 +2,8 @@
 import asyncio
 import base64
 import json
+import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -72,6 +74,16 @@ class _PmonGate:
         return None
 
 
+def _kill_tree(proc) -> None:
+    """杀掉探针的整个进程组：超时时它可能正卡在 nvidia-smi 的等待里，只杀 python3
+    会把 nvidia-smi 留成孤儿继续抢驱动锁（拥挤机器上形成正反馈，拖慢后续每一次采集）。
+    非 POSIX 平台没有进程组，退回只杀本进程。"""
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (AttributeError, OSError):
+        proc.kill()
+
+
 class LocalRunner:
     def __init__(self, top_n: int = 10):
         self._top_n = top_n
@@ -82,11 +94,12 @@ class LocalRunner:
         proc = await asyncio.create_subprocess_exec(
             sys.executable, "-c", payload_code, str(self._top_n),
             "1" if self.pmon.want(_now()) else "0",
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            start_new_session=True)                 # 独立进程组：超时可整组清理
         try:
             out, err = await asyncio.wait_for(proc.communicate(), timeout)
         except asyncio.TimeoutError:
-            proc.kill()
+            _kill_tree(proc)
             await proc.wait()                          # reap 子进程，消除 Proactor transport 未清理噪音
             raise ProbeError("probe timeout")
         if proc.returncode != 0:
