@@ -187,9 +187,30 @@ class _NvmlUtil(ctypes.Structure):
     _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
 
 
-class _NvmlMem(ctypes.Structure):
+class _NvmlMem(ctypes.Structure):               # v1：used 把驱动预留也算进去
     _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong),
                 ("used", ctypes.c_ulonglong)]
+
+
+class _NvmlMemV2(ctypes.Structure):              # v2：reserved 单列（nvidia-smi 用的就是它）
+    _fields_ = [("version", ctypes.c_uint), ("total", ctypes.c_ulonglong),
+                ("reserved", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong),
+                ("used", ctypes.c_ulonglong)]
+
+
+def _nvml_meminfo(lib, h):
+    """(used, total) MiB。优先 v2：v1 的 used 把驱动预留（L40 每卡 611 MiB，ECC/页表/固件）
+    算进"已用"，空闲卡会显示占用了 0.6G 却没有任何进程；v2 的 used 与 nvidia-smi 一致。"""
+    fn = getattr(lib, "nvmlDeviceGetMemoryInfo_v2", None)
+    if fn is not None:
+        m = _NvmlMemV2()
+        m.version = ctypes.sizeof(_NvmlMemV2) | (2 << 24)
+        if fn(h, ctypes.byref(m)) == 0:
+            return m.used / 1048576.0, m.total / 1048576.0
+    m = _NvmlMem()
+    if lib.nvmlDeviceGetMemoryInfo(h, ctypes.byref(m)) != 0:
+        return None, None
+    return m.used / 1048576.0, m.total / 1048576.0
 
 
 class _NvmlProcInfo(ctypes.Structure):          # v1 布局：pid + 显存字节
@@ -240,9 +261,9 @@ def nvml_gpus(lib):
         h = ctypes.c_void_p()
         if lib.nvmlDeviceGetHandleByIndex(ctypes.c_uint(i), ctypes.byref(h)) != 0:
             continue
-        u, m = _NvmlUtil(), _NvmlMem()
+        u = _NvmlUtil()
         lib.nvmlDeviceGetUtilizationRates(h, ctypes.byref(u))
-        lib.nvmlDeviceGetMemoryInfo(h, ctypes.byref(m))
+        used_mib, total_mib = _nvml_meminfo(lib, h)
         temp, pwr, lim, fan = (ctypes.c_uint(0) for _ in range(4))
         r_temp = lib.nvmlDeviceGetTemperature(h, ctypes.c_uint(_NVML_TEMPERATURE_GPU), ctypes.byref(temp))
         r_pwr = lib.nvmlDeviceGetPowerUsage(h, ctypes.byref(pwr))
@@ -252,7 +273,7 @@ def nvml_gpus(lib):
             "index": i, "name": _nvml_str(lib, lib.nvmlDeviceGetName, h),
             "uuid": _nvml_str(lib, lib.nvmlDeviceGetUUID, h),
             "utilization": float(u.gpu), "mem_utilization": float(u.memory),
-            "mem_used": m.used / 1048576.0, "mem_total": m.total / 1048576.0,
+            "mem_used": used_mib, "mem_total": total_mib,
             "temperature": float(temp.value) if _nvml_ok(r_temp) else None,
             "power_draw": pwr.value / 1000.0 if _nvml_ok(r_pwr) else None,        # mW → W
             "power_limit": lim.value / 1000.0 if _nvml_ok(r_lim) else None,

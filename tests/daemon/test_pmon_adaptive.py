@@ -193,8 +193,13 @@ class _FakeNvml:
         p._obj.gpu, p._obj.memory = 10 * h.value, 20
         return 0
 
-    def nvmlDeviceGetMemoryInfo(self, h, p):
-        p._obj.total, p._obj.free, p._obj.used = 1 << 30, 1 << 29, 1 << 29
+    def nvmlDeviceGetMemoryInfo(self, h, p):            # v1：used 含驱动预留
+        p._obj.total, p._obj.free, p._obj.used = 1 << 30, (1 << 30) - (628 << 20), 628 << 20
+        return 0
+
+    def nvmlDeviceGetMemoryInfo_v2(self, h, p):         # v2：reserved 单列，used 与 nvidia-smi 一致
+        p._obj.total, p._obj.reserved = 1 << 30, 611 << 20
+        p._obj.free, p._obj.used = (1 << 30) - (628 << 20), 17 << 20
         return 0
 
     def nvmlDeviceGetTemperature(self, h, s, p):
@@ -239,7 +244,8 @@ def test_collect_uses_nvml_when_library_loads(monkeypatch, tmp_path):
     g0, g1 = snap["gpus"]
     assert (g0["index"], g0["name"], g0["uuid"]) == (0, "Fake GPU", "GPU-fake-1")
     assert g0["utilization"] == 10.0 and g0["mem_utilization"] == 20.0
-    assert g0["mem_used"] == 512.0 and g0["mem_total"] == 1024.0   # 字节 → MiB
+    assert g0["mem_used"] == 17.0 and g0["mem_total"] == 1024.0    # v2：不含驱动预留（611 MiB）
+
     assert g0["temperature"] == 50.0 and g0["power_draw"] == 123.0 and g0["power_limit"] == 300.0
     assert g0["fan_speed"] is None and g1["utilization"] == 20.0
     procs = snap["gpu_processes"]
@@ -510,3 +516,21 @@ def test_proc_meta_pmem_none_when_meminfo_unreadable(tmp_path):
     m = _proc_meta_from_proc(["1"], str(base))["1"]
     assert m["host_mem_pct"] is None and m["host_mem_kb"] == 4.0
     assert m["elapsed"] == "00:05" and m["command"] == "x"
+
+
+def test_nvml_meminfo_falls_back_to_v1_without_reserved(tmp_path):
+    """驱动没有 v2 接口时退回 v1：used 会含驱动预留（空闲卡显示 0.6G），这是旧驱动口径。"""
+    import ctypes
+
+    import gpuviewer_daemon.probe.probe_script as ps
+
+    class V1Only(_FakeNvml):
+        nvmlDeviceGetMemoryInfo_v2 = None            # 显式去掉 v2
+
+        def nvmlDeviceGetMemoryInfo(self, h, p):     # v1 口径：used = 真实 + 预留
+            p._obj.total, p._obj.free, p._obj.used = 1 << 30, (1 << 30) - (628 << 20), 628 << 20
+            return 0
+
+    h = ctypes.c_void_p(1)
+    used, total = ps._nvml_meminfo(V1Only(), h)
+    assert used == 628.0 and total == 1024.0
