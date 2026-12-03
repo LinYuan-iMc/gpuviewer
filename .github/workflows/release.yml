@@ -53,14 +53,14 @@ jobs:
           if (-not $m.Success) { throw "CHANGELOG.md 里没有 [$ver] 小节" }
           $notes = "# GPUViewer $TAG" + "`r`n" + $m.Groups[1].Value.TrimEnd() + @"
 
-## 升级
+          ## 升级
 
-下载 `GPUViewer.exe` 双击即用（单文件，无需 Python），覆盖旧版即可，配置与守护进程不受影响。
-采集侧的改进需要同时更新守护进程：用新版客户端重新运行一次初始化向导即可——检测到已有部署时会
-复用现有 token 与配置，只升级代码并重启服务，历史数据保留。
+          下载 `GPUViewer.exe` 双击即用（单文件，无需 Python），覆盖旧版即可，配置与守护进程不受影响。
+          采集侧的改进需要同时更新守护进程：用新版客户端重新运行一次初始化向导即可——检测到已有部署时会
+          复用现有 token 与配置，只升级代码并重启服务，历史数据保留。
 
-**校验**：源码经完整测试矩阵与 ruff 静态检查（CI 全绿）；exe 由 GitHub 构建机从 tag 提交构建，
-构建后通过启动冒烟验证。
-"@
+          **校验**：源码经完整测试矩阵与 ruff 静态检查（CI 全绿）；exe 由 GitHub 构建机从 tag 提交构建，
+          构建后通过启动冒烟验证。
+          "@
           $notes | Set-Content notes.md -Encoding utf8
           gh release create $TAG "dist\GPUViewer.exe" --verify-tag --title "$TAG" --notes-file notes.md
