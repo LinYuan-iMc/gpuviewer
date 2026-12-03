@@ -47,6 +47,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: |
+          $TAG = $env:TAG                                  # PowerShell 里环境变量要走 $env:
           $ver = $TAG.TrimStart("v")
           $c = Get-Content CHANGELOG.md -Raw -Encoding utf8
           $m = [regex]::Match($c, "(?s)## \[$([regex]::Escape($ver))\][^\r\n]*\r?\n(.*?)(?=\r?\n## \[)")
