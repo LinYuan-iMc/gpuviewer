@@ -35,20 +35,21 @@ class _Hanging:
 
 
 def test_nvidia_timeout_keeps_host_data(monkeypatch):
-    procs = (_Hanging(), _Hanging(), _Hanging())
+    procs = (_Hanging(), _Hanging())            # nvidia-smi 退路的两路查询
+    monkeypatch.setattr(probe, "_nvml_load", lambda: None)       # 强制走 nvidia-smi 退路
     monkeypatch.setattr(probe, "_nvidia_launch", lambda base, want_pmon=True: procs)
     snap = probe.collect(str(FIX), interval=0, top_n=3)
     assert "nvidia-smi gpu: timeout" in snap["errors"]
     assert snap["gpus"] == [] and snap["gpu_processes"] == []
     assert snap["cpu"].get("cores"), "GPU 超时把主机数据也一起丢了"
     assert all(p.killed for p in procs), "超时的 nvidia-smi 没有被 kill"
-    # 超时不算"跑了但没数据"——否则 daemon 会当成驱动未开 accounting，停跑 pmon 6 小时
+    # 没拿到 pmon 输出不算"跑了但没数据"——否则 daemon 会当成驱动未开 accounting，停跑 6 小时
     assert snap["pmon_ran"] is False
 
 
 def test_nvidia_waits_share_one_budget(monkeypatch):
     """三路 nvidia-smi 共用 NVIDIA_BUDGET_S：第一路把预算耗尽，后面只剩最小值。
-    对照：旧实现各等 6s（串行最坏 18s），本用例在旧实现下 seen == [6, 6, 6]。"""
+    对照：旧实现各等 6s，本用例在旧实现下 seen == [6, 6]。"""
     clock = [1000.0]
     real = time
 
@@ -66,31 +67,36 @@ def test_nvidia_waits_share_one_budget(monkeypatch):
         return "", True
 
     monkeypatch.setattr(probe, "_nvidia_collect", fake_collect)
-    monkeypatch.setattr(probe, "_nvidia_launch", lambda base, want_pmon=True: (1, 2, 3))
+    monkeypatch.setattr(probe, "_nvml_load", lambda: None)
+    monkeypatch.setattr(probe, "_nvidia_launch", lambda base, want_pmon=True: (1, 2))
     probe.collect(str(FIX), interval=0, top_n=3)
-    assert len(seen) == 3
+    assert len(seen) == 2
     assert probe.NVIDIA_BUDGET_S - 0.01 <= seen[0] <= probe.NVIDIA_BUDGET_S
     assert sum(seen) <= probe.NVIDIA_BUDGET_S + 0.2, "三路等待没有共用一个预算: %s" % seen
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="进程组清理是 POSIX 语义")
-async def test_local_runner_timeout_kills_children(tmp_path):
-    """探针超时后，它派生的 nvidia-smi 一类子进程不能残留（否则继续抢驱动锁）。
-    对照：旧实现只 proc.kill()，子进程 sleep 会存活。"""
+async def test_worker_timeout_kills_children(tmp_path, monkeypatch):
+    """worker 卡死不回答时，超时后整个进程组被清理：它派生的子进程不能残留。"""
     pid_file = tmp_path / "child.pid"
-    code = ("import subprocess, time, pathlib\n"
-            "p = subprocess.Popen(['sleep', '100'])\n"
-            "pathlib.Path(%r).write_text(str(p.pid))\n"
-            "time.sleep(100)\n" % str(pid_file))
+    monkeypatch.setattr(runner, "_PROBE_SRC",
+                        "import subprocess, time, pathlib" + chr(10)
+                        + "p = subprocess.Popen(['sleep', '100'])" + chr(10)
+                        + "pathlib.Path(%r).write_text(str(p.pid))" % str(pid_file) + chr(10)
+                        + "time.sleep(100)" + chr(10))
+    r = runner.LocalRunner()
+    r._sampler.start = lambda: None
     with pytest.raises(runner.ProbeError, match="timeout"):
-        await runner.LocalRunner()._exec(code, timeout=1.5)
+        await r.run(timeout=1.5)
     pid = int(pid_file.read_text())
     deadline = time.time() + 3
     while time.time() < deadline:
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
-            return
+            break
         time.sleep(0.1)
-    os.kill(pid, 9)
-    pytest.fail("探针超时后子进程 sleep(%d) 仍存活——进程组没有被清理" % pid)
+    else:
+        os.kill(pid, 9)
+        pytest.fail("worker 超时后子进程 sleep(%d) 仍存活——进程组没有被清理" % pid)
+    await r.close()

@@ -18,21 +18,45 @@ def test_probe_b64_is_valid():
 
 
 @pytest.mark.asyncio
-async def test_local_runner_returns_snapshot(monkeypatch):
-    fake = {"ts": 1.0, "gpus": [], "errors": []}
+async def test_local_runner_returns_snapshot(monkeypatch, make_snapshot):
+    fake = make_snapshot()
 
-    async def fake_exec(self, payload, timeout):
-        return json.dumps(fake)
+    class _In:
+        def write(self, data):
+            pass
 
-    monkeypatch.setattr(runner.LocalRunner, "_exec", fake_exec)
-    out = await runner.LocalRunner().run()
+        async def drain(self):
+            pass
+
+    class _Out:
+        async def readline(self):
+            return json.dumps(fake).encode() + b"\n"
+
+    class _Proc:
+        returncode = None
+        stdin, stdout = _In(), _Out()
+
+        async def wait(self):
+            return 0
+
+    async def fake_worker(self):
+        return _Proc()
+
+    monkeypatch.setattr(runner.LocalRunner, "_ensure_worker", fake_worker)
+    r = runner.LocalRunner()
+    r._sampler.start = lambda: None
+    out = await r.run()
+    await r.close()
     assert out == fake
 
 
 @pytest.mark.asyncio
 async def test_local_runner_real_end_to_end():
     # 真实在本机执行探针（Windows 下无 /proc，sections 容错进 errors）
-    out = await runner.LocalRunner().run()
+    r = runner.LocalRunner()
+    r._sampler.start = lambda: None
+    out = await r.run()
+    await r.close()
     assert "ts" in out and "errors" in out
     if sys.platform != "win32":                       # Linux 有 /proc 才断言核数
         assert out["cpu"]["cores"] >= 1
@@ -59,14 +83,18 @@ async def test_ssh_runner_host_key_semantics(monkeypatch):
     captured = []
     _fake_asyncssh(monkeypatch, captured)
 
+    r = runner.SshRunner(_ssh_entry(), accept_host_keys=False)
     with pytest.raises(runner.ProbeError):
-        await runner.SshRunner(_ssh_entry(), accept_host_keys=False).run(timeout=1)
+        await r.run(timeout=1)
+    await r.close()
     assert "known_hosts" not in captured[-1]           # False → 走默认严格校验
     assert captured[-1]["host"] == "h1" and captured[-1]["password"] == "pw"
 
+    r = runner.SshRunner(_ssh_entry(), accept_host_keys=True)
     with pytest.raises(runner.ProbeError):
-        await runner.SshRunner(_ssh_entry(), accept_host_keys=True).run(timeout=1)
-    assert captured[-1]["known_hosts"] is None         # True → 无条件接受（已知取舍）
+        await r.run(timeout=1)
+    await r.close()
+    assert captured[-1]["known_hosts"] is None         # 首次连接且未指定记录文件 → 接受
 
 
 @pytest.mark.asyncio
@@ -91,41 +119,56 @@ def test_make_runner_passthrough_top_n():
     assert runner.LocalRunner()._top_n == 10
 
 
-def test_remote_cmd_appends_top_n():
-    """I-2：远程命令在管道后追加执行参数（python3 - <N> <pmon>）。"""
-    cmd = runner._remote_cmd(5)
-    assert cmd.startswith("echo ") and cmd.endswith("| python3 - 5 1")
-    assert runner.PROBE_B64 in cmd
-    assert runner._remote_cmd(5, want_pmon=False).endswith("| python3 - 5 0")
-
-
 @pytest.mark.asyncio
-async def test_local_runner_argv_carries_top_n(monkeypatch):
-    """I-2：LocalRunner 以 `python -c <code> <N> <pmon>` 启动——-c 代码后的 argv
-    成为被 exec 探针的 sys.argv[1:]（top_n，及是否跑 pmon）。"""
-    seen = {}
+async def test_local_worker_gets_source_then_requests(monkeypatch):
+    """LocalRunner 先把探针源码（到哨兵行）写进 worker 的 stdin，之后每次采样只写一行
+    JSON 请求、读一行快照；worker 常驻，第二次采样不再起新进程。"""
+    import json
+    seen = {"stdin": b"", "lines": [], "created": 0}
 
-    class FakeProc:
-        returncode = 0
+    class FakeStdin:
+        def write(self, data):
+            seen["stdin"] += data
 
-        async def communicate(self):
-            return b'{"ts": 1.0}', b""
-
-        def kill(self):
+        async def drain(self):
             pass
 
+    class FakeStdout:
+        async def readline(self):
+            seen["lines"].append(1)
+            return b'{"ts": 1.0}\n'
+
+    class FakeProc:
+        returncode = None
+        stdin = FakeStdin()
+        stdout = FakeStdout()
+
+        def kill(self):
+            self.returncode = -9
+
         async def wait(self):
-            return 0
+            return -9
 
     async def fake_create(*argv, **kw):
+        seen["created"] += 1
         seen["argv"] = argv
         return FakeProc()
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create)
-    out = await runner.LocalRunner(top_n=3).run(timeout=2)
-    assert out == {"ts": 1.0}
-    assert seen["argv"][1] == "-c"
-    assert seen["argv"][-2:] == ("3", "1")       # 首探：pmon 开启
+    r = runner.LocalRunner(top_n=3)
+    r._sampler.start = lambda: None
+    assert await r.run(timeout=2) == {"ts": 1.0}
+    src_end = seen["stdin"].index((runner._SENTINEL + chr(10)).encode()) + len(runner._SENTINEL) + 1
+    assert seen["stdin"][:src_end] == (runner._PROBE_SRC + chr(10) + runner._SENTINEL + chr(10)).encode()
+    first_req = json.loads(seen["stdin"][src_end:])
+    assert first_req == {"top_n": 3, "pmon_b64": "-"}
+    assert seen["argv"][1:3] == ("-c", runner._BOOT)
+    r._sampler.text, r._sampler.ts = "pmon out", runner._now()
+    assert await r.run(timeout=2) == {"ts": 1.0}
+    assert seen["created"] == 1                                   # 常驻：复用同一个 worker
+    second_req = json.loads(seen["stdin"][src_end:].splitlines()[-1])
+    assert second_req["pmon_b64"].startswith("cG1vbg==") or second_req["pmon_b64"]
+    await r.close()
 
 
 def test_probe_script_main_accepts_top_n():

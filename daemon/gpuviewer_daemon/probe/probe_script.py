@@ -4,10 +4,14 @@
 所有读取函数带 base 参数（默认 "/proc"），tests/fixtures/proc 提供同名样本文件。
 nvidia-smi 相关函数优先读 <base>/nvidia-smi-*.txt（测试用），否则执行真实命令。
 """
+import base64
+import contextlib
+import ctypes
 import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 PSEUDO_FS = {"proc", "sysfs", "devtmpfs", "tmpfs", "devpts", "securityfs",
@@ -167,6 +171,114 @@ GPU_QUERY = ("index,name,uuid,utilization.gpu,utilization.memory,memory.used,"
              "memory.total,temperature.gpu,power.draw,power.limit,fan.speed")
 
 
+# ---------- NVML：驱动自带的 C 库，ctypes 直调（纯标准库，被监控机不需要装任何包）----------
+# 为什么不用 nvidia-smi：它是 NVML 的命令行外壳，每次调用要起进程、初始化、枚举、格式化；
+# 负载高的机器上一次 --query-gpu 实测 1.4~1.6s、pmon 2~3s，而同样 8 张卡的指标直接问
+# NVML 只要 40~120ms（nvitop 就是这么做的）。代价是每次探针新进程要付一次 nvmlInit
+# （负载高时 0.4~0.9s）。库找不到或初始化失败时退回 nvidia-smi 路径。
+_NVML_LIBS = ("libnvidia-ml.so.1", "libnvidia-ml.so", "nvidia-ml.dll")
+_NVML_TEMPERATURE_GPU = 0
+_NVML_VALUE_NOT_AVAILABLE = (1 << 64) - 1      # WDDM 下 usedGpuMemory 的占位值
+_NVML_LIB = None                               # 进程内缓存：常驻 worker 只初始化一次
+_NVML_TRIED = False
+
+
+class _NvmlUtil(ctypes.Structure):
+    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+
+class _NvmlMem(ctypes.Structure):
+    _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong),
+                ("used", ctypes.c_ulonglong)]
+
+
+class _NvmlProcInfo(ctypes.Structure):          # v1 布局：pid + 显存字节
+    _fields_ = [("pid", ctypes.c_uint), ("usedGpuMemory", ctypes.c_ulonglong)]
+
+
+def _nvml_load():
+    """加载 NVML 并初始化；任何失败返回 None（调用方退回 nvidia-smi）。
+    进程内只尝试一次：常驻 worker 模式下初始化一次反复使用（负载高时 init 要 0.8s，
+    是单次探针最大的固定开销）；失败也不重试——worker 由 daemon 重启即可恢复。"""
+    global _NVML_LIB, _NVML_TRIED
+    if _NVML_TRIED:
+        return _NVML_LIB
+    _NVML_TRIED = True
+    for name in _NVML_LIBS:
+        try:
+            lib = ctypes.CDLL(name)
+        except OSError:
+            continue
+        try:
+            if lib.nvmlInit() == 0:
+                _NVML_LIB = lib
+        except Exception:                       # noqa: BLE001
+            pass
+        return _NVML_LIB
+    return None
+
+
+def _nvml_ok(ret):
+    return ret == 0
+
+
+def _nvml_str(lib, fn, handle, size=96):
+    buf = ctypes.create_string_buffer(size)
+    try:
+        return fn(handle, buf, ctypes.c_uint(size)) == 0 and buf.value.decode("utf-8", "replace")
+    except Exception:                           # noqa: BLE001
+        return ""
+
+
+def nvml_gpus(lib):
+    """与 read_gpus 同构：index/name uuid/利用率/显存/温度/功耗/风扇。"""
+    count = ctypes.c_uint(0)
+    if lib.nvmlDeviceGetCount(ctypes.byref(count)) != 0:
+        return []
+    out = []
+    for i in range(count.value):
+        h = ctypes.c_void_p()
+        if lib.nvmlDeviceGetHandleByIndex(ctypes.c_uint(i), ctypes.byref(h)) != 0:
+            continue
+        u, m = _NvmlUtil(), _NvmlMem()
+        lib.nvmlDeviceGetUtilizationRates(h, ctypes.byref(u))
+        lib.nvmlDeviceGetMemoryInfo(h, ctypes.byref(m))
+        temp, pwr, lim, fan = (ctypes.c_uint(0) for _ in range(4))
+        r_temp = lib.nvmlDeviceGetTemperature(h, ctypes.c_uint(_NVML_TEMPERATURE_GPU), ctypes.byref(temp))
+        r_pwr = lib.nvmlDeviceGetPowerUsage(h, ctypes.byref(pwr))
+        r_lim = lib.nvmlDeviceGetEnforcedPowerLimit(h, ctypes.byref(lim))
+        r_fan = lib.nvmlDeviceGetFanSpeed(h, ctypes.byref(fan))
+        out.append({
+            "index": i, "name": _nvml_str(lib, lib.nvmlDeviceGetName, h),
+            "uuid": _nvml_str(lib, lib.nvmlDeviceGetUUID, h),
+            "utilization": float(u.gpu), "mem_utilization": float(u.memory),
+            "mem_used": m.used / 1048576.0, "mem_total": m.total / 1048576.0,
+            "temperature": float(temp.value) if _nvml_ok(r_temp) else None,
+            "power_draw": pwr.value / 1000.0 if _nvml_ok(r_pwr) else None,        # mW → W
+            "power_limit": lim.value / 1000.0 if _nvml_ok(r_lim) else None,
+            "fan_speed": float(fan.value) if _nvml_ok(r_fan) else None})
+    return out
+
+
+def nvml_procs(lib, gpus):
+    """占卡进程：[(gpu_uuid, pid, process_name, used_mb)]，与 compute-apps 文本同构。
+    NVML 给的是每个设备句柄下的进程列表，process_name 需另查，这里留空（命令行由 /proc 补）。"""
+    out = []
+    for g in gpus:
+        h = ctypes.c_void_p()
+        if lib.nvmlDeviceGetHandleByIndex(ctypes.c_uint(g["index"]), ctypes.byref(h)) != 0:
+            continue
+        cnt = ctypes.c_uint(256)
+        arr = (_NvmlProcInfo * 256)()
+        if lib.nvmlDeviceGetComputeRunningProcesses(h, ctypes.byref(cnt), arr) != 0:
+            continue
+        for k in range(min(cnt.value, 256)):
+            p = arr[k]
+            used = None if p.usedGpuMemory == _NVML_VALUE_NOT_AVAILABLE else p.usedGpuMemory / 1048576.0
+            out.append((g["uuid"], str(p.pid), "", used))
+    return out
+
+
 def _num(s):
     if s is None:
         return None
@@ -193,15 +305,13 @@ def _run_or_read(cmd, fallback_path):
 
 
 def _nvidia_launch(base, want_pmon=True):
-    """并行预取 nvidia-smi：串行各 ~0.4-0.6s 是探针耗时主因。
-    fixture 模式（gpu.txt 存在）返回 (None, None, None) 走文件路径。
+    """并行预取 nvidia-smi（仅 NVML 不可用时的退路）：串行各 ~0.4-0.6s 是探针耗时主因。
+    fixture 模式（gpu.txt 存在）返回 (None, None) 走文件路径。
 
-    want_pmon=False 时不起 pmon：逐进程利用率需要驱动开 accounting 模式
-    （root 权限），未开启时 pmon 的列恒为 "-"，却是最慢的一次调用
-    （拥挤的共享机上实测 0.7~1.7s，占探针耗时一半以上）。由常驻的 daemon
-    探测一次后经 argv 下发是否需要。"""
+    pmon 不在这里跑：它要观测满 1s（负载高时 2~3s），由 daemon 在后台异步执行、
+    经 argv 送给探针合并（见 collect 的 pmon_text 参数）；want_pmon 参数保留但不再使用。"""
     if os.path.exists(base + "/nvidia-smi-gpu.txt"):
-        return None, None, None
+        return None, None
     try:
         pg = subprocess.Popen(
             ["nvidia-smi", "--query-gpu=" + GPU_QUERY,
@@ -211,13 +321,9 @@ def _nvidia_launch(base, want_pmon=True):
             ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,process_name,"
              "used_memory", "--format=csv,noheader,nounits"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        pm = None
-        if want_pmon:
-            pm = subprocess.Popen(["nvidia-smi", "pmon", "-c", "1"],
-                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        return pg, pp, pm
+        return pg, pp
     except Exception:
-        return None, None, None
+        return None, None
 
 
 def _nvidia_collect(proc, timeout=6):
@@ -366,22 +472,25 @@ def _proc_meta_from_proc(pids, base="/proc"):
     return meta
 
 
-def read_gpu_processes(base="/proc", gpus=None, text=None, pmon_text=None):
+def read_gpu_processes(base="/proc", gpus=None, text=None, pmon_text=None, apps=None):
+    """占卡进程。apps：NVML 路径给出的 [(gpu_uuid, pid, process_name, used_mb)]；
+    为 None 时按 nvidia-smi compute-apps 的 CSV 文本（text）解析。pmon_text 为
+    daemon 后台异步采样、经 argv 送来的最近一次输出（没有则为 None）。"""
     gpus = gpus or []
-    if text is None:
-        text = _run_or_read(
-            ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,process_name,used_memory",
-             "--format=csv,noheader,nounits"], base + "/nvidia-smi-compute-apps.txt")
+    if apps is None:
+        if text is None:
+            text = _run_or_read(
+                ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,process_name,used_memory",
+                 "--format=csv,noheader,nounits"], base + "/nvidia-smi-compute-apps.txt")
+        rows = [[p.strip() for p in line.split(",")] for line in text.strip().splitlines()
+                if line.strip()]
+    else:
+        rows = [[u, p, n, "" if mb is None else "%.0f" % mb] for u, p, n, mb in apps]
     if pmon_text is None:
         fb = base + "/nvidia-smi-pmon.txt"
         if os.path.exists(fb):
-            pmon_text = _read(fb)          # fixture 优先
-        elif not os.path.exists(base + "/nvidia-smi-compute-apps.txt"):
-            # 实机路径才跑真实 pmon；fixture 模式无 pmon 文件即视为无数据
-            pmon_text = _run_or_read(["nvidia-smi", "pmon", "-c", "1"], fb)
+            pmon_text = _read(fb)          # fixture 优先；实机的 pmon 由 daemon 异步采样后传入
     pmon = _parse_pmon(pmon_text)
-    rows = [[p.strip() for p in line.split(",")] for line in text.strip().splitlines()
-            if line.strip()]
     if not rows:
         return []
     uuid_to_idx = {g["uuid"]: g["index"] for g in gpus}
@@ -501,14 +610,15 @@ def pmon_has_data(text):
 
 
 # ---------- 组装 ----------
-# 三路 nvidia-smi 共用的收割预算（秒）。拥挤机器上它们争同一把驱动锁、常常一起变慢：
-# 若各自等 6s 串行，最坏 18s，外层探针超时（10s）一到整份快照作废——连已经读好的
-# CPU/内存/网络一起丢，正是线上"采样断档"的直接根因。预算用完就放弃 GPU 部分，
-# 其余照常返回：errors 非空 → daemon 标 degraded，客户端仍能看到主机数据。
+# nvidia-smi 退路里两路查询共用的收割预算（秒）。拥挤机器上它们争同一把驱动锁、常常
+# 一起变慢：若各等 6s 串行最坏 12s，外层探针超时一到整份快照作废。预算用完就放弃
+# GPU 部分，其余照常返回：errors 非空 → daemon 标 degraded。
 NVIDIA_BUDGET_S = 4.0
 
 
-def collect(base="/proc", interval=0.2, top_n=10, want_pmon=True):
+def collect(base="/proc", interval=0.2, top_n=10, want_pmon=True, pmon_text=None):
+    """采集一份快照。GPU 指标优先走 NVML（驱动库直调，8 卡约 0.1s），库不可用时退回
+    nvidia-smi；逐进程利用率（pmon）由 daemon 后台异步采样后经 pmon_text 传入。"""
     errors = []
 
     def safe(fn, *a, **k):
@@ -518,8 +628,18 @@ def collect(base="/proc", interval=0.2, top_n=10, want_pmon=True):
             errors.append("%s: %s" % (getattr(fn, "__name__", "?"), e))
             return None
 
-    pg, pp, pm = _nvidia_launch(base, want_pmon)    # 先并行点火，与 /proc 读取重叠
+    fixture = os.path.exists(base + "/nvidia-smi-gpu.txt")
+    lib = None if fixture else _nvml_load()
+    if lib is not None:
+        pg = pp = None                              # NVML 可用：不起 nvidia-smi
+    else:
+        pg, pp = _nvidia_launch(base, want_pmon)    # 先并行点火，与 /proc 读取重叠
     host = safe(read_host, base)
+    # read_top 遍历全部 /proc/<pid>（高负载机上 0.5s）：放到线程里与 read_cpu 的采样
+    # 窗口（0.2s）重叠，不再串行相加
+    box = []
+    threading.Thread(target=lambda: box.append(safe(read_top, base, top_n) or ([], [])),
+                     daemon=True).start()
     cpu = safe(read_cpu, base, interval)
     mem = safe(read_mem, base)
     disks = safe(read_disks, base)
@@ -527,41 +647,80 @@ def collect(base="/proc", interval=0.2, top_n=10, want_pmon=True):
     # 时间戳在网络计数器读完的这一刻打：原先在整个探针结束时打（nvidia-smi 可能又慢
     # 几秒），_net_rates 用相邻时间戳之差算速率，dt 偏大 → 速率系统性偏低
     ts = time.time()
-    # read_top 遍历全部 /proc/<pid>（高负载机上 0.5s），且不依赖 nvidia-smi
-    # 的结果——必须放在收割之前与三路 nvidia-smi 重叠，否则白等一个窗口。
-    top = safe(read_top, base, top_n) or ([], [])
-    deadline = time.monotonic() + NVIDIA_BUDGET_S
-    nvidia_timeouts = []
+    top = box[0] if box else ([], [])
+    if lib is not None:
+        gpus = safe(nvml_gpus, lib) or []
+        apps = safe(nvml_procs, lib, gpus) or []
+        gprocs = safe(read_gpu_processes, base, gpus, None, pmon_text, apps=apps)
+        source = "nvml"
+    else:
+        deadline = time.monotonic() + NVIDIA_BUDGET_S
 
-    def harvest(proc, what):
-        text, timed_out = _nvidia_collect(proc, deadline - time.monotonic())
-        if timed_out:
-            nvidia_timeouts.append(what)
-            errors.append("nvidia-smi %s: timeout" % what)
-        return text
+        def harvest(proc, what):
+            text, timed_out = _nvidia_collect(proc, deadline - time.monotonic())
+            if timed_out:
+                errors.append("nvidia-smi %s: timeout" % what)
+            return text
 
-    g_text, a_text, pm_text = harvest(pg, "gpu"), harvest(pp, "apps"), harvest(pm, "pmon")
-    gpus = safe(read_gpus, base, g_text)
-    gprocs = safe(read_gpu_processes, base, gpus or [], a_text, pm_text)
+        g_text, a_text = harvest(pg, "gpu"), harvest(pp, "apps")
+        gpus = safe(read_gpus, base, g_text)
+        gprocs = safe(read_gpu_processes, base, gpus or [], a_text, pmon_text)
+        source = "nvidia-smi"
     return {"ts": ts, "errors": errors,
             "host": host or {}, "cpu": cpu or {}, "memory": mem or {},
             "disks": disks or [], "gpus": gpus or [], "gpu_processes": gprocs or [],
             "net": net or [], "top_cpu": top[0], "top_mem": top[1],
-            # 供 daemon 判断 pmon 是否值得继续跑：本次是否执行 + 是否出了数据。
-            # pmon 超时不算"跑了但没数据"——那会被当成驱动未开 accounting 而停跑 6 小时
-            "pmon_ran": pm is not None and "pmon" not in nvidia_timeouts,
-            "pmon_ok": pmon_has_data(pm_text)}
+            # 供 daemon 判断 pmon 是否值得继续跑：本次是否拿到了输出 + 是否出了数据。
+            # pmon 超时（daemon 没送来文本）不算"跑了但没数据"——那会被当成驱动未开
+            # accounting 而停跑 6 小时
+            "pmon_ran": pmon_text is not None,
+            "pmon_ok": pmon_has_data(pmon_text),
+            "gpu_source": source}
+
+
+def worker_main():
+    """常驻模式：stdin 每行一个 JSON 请求 {"top_n": 10, "pmon_b64": "-"}，每个请求回一行
+    JSON 快照；stdin 关闭即退出。
+
+    单次探针模式的固定开销——python 启动、nvmlInit（负载高时 0.8s）——每次采样都要付一遍，
+    采样节奏被拖到 2s 以上；常驻进程只付一次，每次采样只剩 NVML 查询 + /proc 读取。"""
+    out = sys.stdout
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except ValueError:
+            req = {}
+        pmon_text = None
+        b = req.get("pmon_b64")
+        if b and b != "-":
+            with contextlib.suppress(Exception):
+                pmon_text = base64.b64decode(b).decode("utf-8", "replace")
+        try:
+            snap = collect(top_n=int(req.get("top_n", 10)), pmon_text=pmon_text)
+        except Exception as e:                      # noqa: BLE001  单次失败不拖垮 worker
+            snap = {"ts": time.time(), "errors": ["collect: %s" % e], "host": {}, "cpu": {},
+                    "memory": {}, "disks": [], "gpus": [], "gpu_processes": [], "net": [],
+                    "top_cpu": [], "top_mem": [], "pmon_ran": False, "pmon_ok": False}
+        out.write(json.dumps(snap) + "\n")
+        out.flush()
 
 
 def main():
     # 执行参数（由 runner 在载荷尾部追加，见 runner.py）：
+    #   worker          → 常驻模式（请求/快照按行走 stdin/stdout）
     #   sys.argv[1] = top_n
-    #   sys.argv[2] = want_pmon（"0" 关闭逐进程利用率采样，缺省开启）
+    #   sys.argv[2] = 最近一次 pmon 输出的 base64（daemon 后台异步采样）；"" / "-" / "0" 表示没有
+    if len(sys.argv) > 1 and sys.argv[1] == "worker":
+        worker_main()
+        return
     n = int(sys.argv[1]) if len(sys.argv) > 1 else 10
-    want_pmon = True
-    if len(sys.argv) > 2 and sys.argv[2] == "0":
-        want_pmon = False
-    json.dump(collect(top_n=n, want_pmon=want_pmon), sys.stdout)
+    pmon_text = None
+    if len(sys.argv) > 2 and sys.argv[2] not in ("", "-", "0"):
+        pmon_text = base64.b64decode(sys.argv[2]).decode("utf-8", "replace")
+    json.dump(collect(top_n=n, pmon_text=pmon_text), sys.stdout)
 
 
 if __name__ == "__main__":

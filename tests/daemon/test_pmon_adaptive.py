@@ -49,9 +49,35 @@ def test_pmon_gate_ignores_snapshots_where_pmon_did_not_run():
     assert g._decided is False and g.want(now=1.0) is True
 
 
-def test_remote_cmd_carries_pmon_flag():
-    assert runner._remote_cmd(5, want_pmon=True).endswith("| python3 - 5 1")
-    assert runner._remote_cmd(5, want_pmon=False).endswith("| python3 - 5 0")
+def test_worker_bootstrap_reads_source_until_sentinel():
+    """常驻 worker 的引导程序从 stdin 读到哨兵行为止再 exec；哨兵不得出现在探针源码里。"""
+    import gpuviewer_daemon.probe.runner as runner
+    assert runner._SENTINEL == "__GV_END__" and runner._SENTINEL not in runner._PROBE_SRC
+    assert "sys.stdin.readline" in runner._BOOT and repr(runner._SENTINEL + chr(10)) in runner._BOOT
+
+
+def test_worker_main_answers_each_request_line(monkeypatch):
+    """worker 模式：每行一个 JSON 请求、回一行快照；stdin 结束即退出。"""
+    import io
+    import json
+
+    import gpuviewer_daemon.probe.probe_script as ps
+    seen = []
+
+    def fake_collect(**kw):
+        seen.append(kw)
+        return {"ts": 1.0, "pmon_ran": kw.get("pmon_text") is not None}
+
+    monkeypatch.setattr(ps, "collect", fake_collect)
+    monkeypatch.setattr(sys, "argv", ["probe", "worker"])
+    out = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"top_n": 3, "pmon_b64": "QUJD"}' + chr(10) + "garbage" + chr(10)))
+    ps.main()
+    lines = out.getvalue().splitlines()
+    assert len(lines) == 2 and json.loads(lines[0])["pmon_ran"] is True
+    assert seen[0]["top_n"] == 3 and seen[0]["pmon_text"] == "ABC"
+    assert seen[1]["top_n"] == 10 and seen[1]["pmon_text"] is None      # 坏行 → 默认请求
 
 
 # ------------------------------------------------- 探针侧：pmon_has_data / argv
@@ -67,8 +93,9 @@ def test_pmon_has_data_detects_numeric_columns():
     assert not pmon_has_data("") and not pmon_has_data(None)
 
 
-def test_probe_main_pmon_flag_zero_skips_pmon(monkeypatch):
-    """argv[2]=="0" → main() 把 want_pmon=False 传给 collect（不起 pmon）。"""
+def test_probe_main_decodes_pmon_argv(monkeypatch):
+    """argv[2] 是 base64 的 pmon 输出；缺省 / "-" / "0" / "" 都表示没有。"""
+    import base64
     import io
     import json
 
@@ -77,22 +104,22 @@ def test_probe_main_pmon_flag_zero_skips_pmon(monkeypatch):
 
     def fake_collect(**kw):
         seen.update(kw)
-        return {"ts": 1.0, "pmon_ran": False, "pmon_ok": False}
+        return {"ts": 1.0, "pmon_ran": kw.get("pmon_text") is not None, "pmon_ok": False}
 
     monkeypatch.setattr(ps, "collect", fake_collect)
     buf = io.StringIO()
     monkeypatch.setattr(sys, "stdout", buf)
-    monkeypatch.setattr(sys, "argv", ["probe", "3", "0"])
-    ps.main()
-    assert seen["want_pmon"] is False and seen["top_n"] == 3
-    assert json.loads(buf.getvalue())["pmon_ran"] is False
-
-    # 缺省（只有 top_n）与 "1" 都保持开启——不破坏既有调用方
-    for argv, expect in ((["probe", "4"], True), (["probe", "4", "1"], True)):
+    text = "# gpu pid type sm mem enc dec command\n 0 12 C 50 3 0 0 py\n"
+    cases = ((["probe", "3"], None), (["probe", "3", "0"], None), (["probe", "3", "-"], None),
+             (["probe", "3", base64.b64encode(text.encode()).decode()], text))
+    for argv, expect in cases:
         seen.clear()
+        buf.seek(0)
+        buf.truncate()
         monkeypatch.setattr(sys, "argv", argv)
         ps.main()
-        assert seen["want_pmon"] is expect and seen["top_n"] == 4
+        assert seen["pmon_text"] == expect and seen["top_n"] == 3, argv
+        assert json.loads(buf.getvalue())["pmon_ran"] is (expect is not None)
 
 
 def test_probe_main_via_real_subprocess_reports_pmon_flags():
@@ -109,27 +136,13 @@ def test_probe_main_via_real_subprocess_reports_pmon_flags():
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
     assert out.returncode == 0, out.stderr.decode("utf-8", "replace")
     snap = json.loads(out.stdout.decode("utf-8"))
-    assert snap["pmon_ran"] is False          # want_pmon=0 → 未起 pmon
+    assert snap["pmon_ran"] is False          # 没送 pmon 输出 → 未合并
     assert isinstance(snap["pmon_ok"], bool)
 
 
-def test_collect_want_pmon_false_does_not_launch_pmon(monkeypatch):
-    """collect(want_pmon=False)：_nvidia_launch 收到 False（不起 pmon 进程）。"""
-    import gpuviewer_daemon.probe.probe_script as ps
-    seen = {}
-
-    def fake_launch(base, want_pmon=True):
-        seen["want"] = want_pmon
-        return None, None, None
-
-    monkeypatch.setattr(ps, "_nvidia_launch", fake_launch)
-    snap = ps.collect(base="/nonexistent", interval=0, top_n=1, want_pmon=False)
-    assert seen["want"] is False
-    assert snap["pmon_ran"] is False and snap["pmon_ok"] is False
-
-
-def test_nvidia_launch_without_pmon_returns_two_procs(monkeypatch):
-    """want_pmon=False → 第三个返回值为 None（不创建 pmon Popen）。"""
+def test_collect_never_launches_pmon(monkeypatch, tmp_path):
+    """pmon 不再由探针启动（它要观测满 1s，是最慢的一环）：由 daemon 后台异步采样，
+    输出经 pmon_text 送入。nvidia-smi 退路只起 query-gpu / compute-apps 两路。"""
     import subprocess
 
     import gpuviewer_daemon.probe.probe_script as ps
@@ -137,16 +150,127 @@ def test_nvidia_launch_without_pmon_returns_two_procs(monkeypatch):
 
     class FakePopen:
         def __init__(self, cmd, **kw):
-            created.append(cmd[1] if len(cmd) > 1 else cmd[0])
+            created.append(cmd[1])
 
         def communicate(self, timeout=None):
             return (b"", b"")
 
     monkeypatch.setattr(subprocess, "Popen", FakePopen)
-    monkeypatch.setattr(ps.os.path, "exists", lambda p: False)
-    pg, pp, pm = ps._nvidia_launch("/nonexistent", want_pmon=False)
-    assert pm is None and pg is not None and pp is not None
+    monkeypatch.setattr(ps, "_nvml_load", lambda: None)
+    pg, pp = ps._nvidia_launch(str(tmp_path))
+    assert pg is not None and pp is not None
     assert "pmon" not in created
+    snap = ps.collect(base=str(tmp_path), interval=0, top_n=1)
+    assert snap["pmon_ran"] is False and snap["pmon_ok"] is False
+    assert snap["gpu_source"] == "nvidia-smi"
+
+
+def test_collect_merges_pmon_text_from_daemon(tmp_path):
+    """daemon 送来的 pmon 输出按 pid 合并：sm%/带宽% 进程表可见，pmon_ran/pmon_ok 置位。"""
+    import gpuviewer_daemon.probe.probe_script as ps
+    text = ("# gpu pid type sm mem enc dec command\n"
+            "    0   12345     C    77     5     0     0   python train.py\n")
+    snap = ps.collect(base=str(tmp_path), interval=0, top_n=1, pmon_text=text)
+    # tmp_path 没有 nvidia 数据：进程表为空，但合并逻辑与标志位可验证
+    assert snap["pmon_ran"] is True and snap["pmon_ok"] is True
+
+
+class _FakeNvml:
+    """ctypes 风格的假 NVML 库：2 张卡，各 1 个进程；风扇不支持。"""
+
+    def nvmlInit(self):
+        return 0
+
+    def nvmlDeviceGetCount(self, p):
+        p._obj.value = 2
+        return 0
+
+    def nvmlDeviceGetHandleByIndex(self, i, p):
+        p._obj.value = int(getattr(i, "value", i)) + 1
+        return 0
+
+    def nvmlDeviceGetUtilizationRates(self, h, p):
+        p._obj.gpu, p._obj.memory = 10 * h.value, 20
+        return 0
+
+    def nvmlDeviceGetMemoryInfo(self, h, p):
+        p._obj.total, p._obj.free, p._obj.used = 1 << 30, 1 << 29, 1 << 29
+        return 0
+
+    def nvmlDeviceGetTemperature(self, h, s, p):
+        p._obj.value = 50
+        return 0
+
+    def nvmlDeviceGetPowerUsage(self, h, p):
+        p._obj.value = 123000
+        return 0
+
+    def nvmlDeviceGetEnforcedPowerLimit(self, h, p):
+        p._obj.value = 300000
+        return 0
+
+    def nvmlDeviceGetFanSpeed(self, h, p):
+        return 1                                   # NVML_ERROR_NOT_SUPPORTED
+
+    def nvmlDeviceGetName(self, h, buf, n):
+        buf.value = b"Fake GPU"
+        return 0
+
+    def nvmlDeviceGetUUID(self, h, buf, n):
+        buf.value = b"GPU-fake-%d" % h.value
+        return 0
+
+    def nvmlDeviceGetComputeRunningProcesses(self, h, cnt, arr):
+        cnt._obj.value = 1
+        arr[0].pid, arr[0].usedGpuMemory = 100 + h.value, 512 << 20
+        return 0
+
+
+def test_collect_uses_nvml_when_library_loads(monkeypatch, tmp_path):
+    """NVML 可用时不碰 nvidia-smi：GPU 指标与进程显存来自驱动库（8 卡约 0.1s）。"""
+    import gpuviewer_daemon.probe.probe_script as ps
+
+    def no_launch(*a, **k):
+        raise AssertionError("NVML 可用时不应启动 nvidia-smi")
+
+    monkeypatch.setattr(ps, "_nvml_load", lambda: _FakeNvml())
+    monkeypatch.setattr(ps, "_nvidia_launch", no_launch)
+    snap = ps.collect(base=str(tmp_path), interval=0, top_n=1)
+    g0, g1 = snap["gpus"]
+    assert (g0["index"], g0["name"], g0["uuid"]) == (0, "Fake GPU", "GPU-fake-1")
+    assert g0["utilization"] == 10.0 and g0["mem_utilization"] == 20.0
+    assert g0["mem_used"] == 512.0 and g0["mem_total"] == 1024.0   # 字节 → MiB
+    assert g0["temperature"] == 50.0 and g0["power_draw"] == 123.0 and g0["power_limit"] == 300.0
+    assert g0["fan_speed"] is None and g1["utilization"] == 20.0
+    procs = snap["gpu_processes"]
+    assert [p["pid"] for p in procs] == [101, 102]
+    assert procs[0]["gpu_index"] == 0 and procs[0]["gpu_mem_mb"] == 512.0
+    assert snap["gpu_source"] == "nvml"
+    assert not [e for e in snap["errors"] if e.startswith(("nvml_gpus", "nvml_procs"))], snap["errors"]   # tmp 目录没有 /proc，主机项报错属正常
+
+
+def test_collect_falls_back_when_nvml_unavailable(monkeypatch, tmp_path):
+    """库找不到 / 初始化失败 → 退回 nvidia-smi 文本路径。"""
+    import gpuviewer_daemon.probe.probe_script as ps
+
+    class FakeProc:
+        def __init__(self, text):
+            self.text = text
+
+        def communicate(self, timeout=None):
+            return self.text.encode(), b""
+
+        def kill(self):
+            pass
+
+    gpu_csv = "0, NVIDIA L40, GPU-aaaa, 87, 55, 34000, 46068, 45, 180.5, 300, 30\n"
+    apps_csv = "GPU-aaaa, 12345, python, 33999\n"
+    monkeypatch.setattr(ps, "_nvml_load", lambda: None)
+    monkeypatch.setattr(ps, "_nvidia_launch", lambda base, want_pmon=True: (FakeProc(gpu_csv), FakeProc(apps_csv)))
+    snap = ps.collect(base=str(tmp_path), interval=0, top_n=1)
+    assert snap["gpu_source"] == "nvidia-smi"
+    assert snap["gpus"][0]["name"] == "NVIDIA L40" and snap["gpus"][0]["utilization"] == 87.0
+    assert snap["gpu_processes"][0]["pid"] == 12345
 
 
 # ------------------------------------------------------ 调度器：耗时观测与日志

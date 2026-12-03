@@ -1,9 +1,11 @@
 """探针执行器：同一份 b64 载荷，local=子进程，ssh=asyncssh。"""
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import os
+import shlex
 import signal
 import sys
 import time
@@ -13,15 +15,18 @@ _PROBE_SRC = (Path(__file__).parent / "probe_script.py").read_text(encoding="utf
 PROBE_B64 = base64.b64encode(_PROBE_SRC.encode("utf-8")).decode("ascii")
 _LOCAL_CODE = "import base64;exec(base64.b64decode('{b64}'))".format(b64=PROBE_B64)
 
+# 常驻探针 worker 的引导。源码经 stdin 送入（探针已超过 30KB，塞进 -c 或 argv 会撞
+# Windows 32K 的命令行上限）：引导程序从 stdin 读到哨兵行为止、exec 之，随后进入
+# worker_main——同一条 stdin 上按行收请求、按行回快照。worker 只启动一次，
+# nvmlInit（负载高时 0.8s）与 python 启动不再每次采样都付。
+_SENTINEL = "__GV_END__"
+_BOOT = ("import sys;sys.argv=['probe','worker'];"
+         "exec(compile(''.join(iter(sys.stdin.readline,%r)),'probe_script.py','exec'))"
+         % (_SENTINEL + "\n"))
+
 
 def _now() -> float:
     return time.time()
-
-
-def _remote_cmd(top_n: int, want_pmon: bool = True) -> str:
-    # 管道后追加参数：python3 从 stdin(-) 读代码时，`-` 之后的 argv 透传给脚本
-    return "echo {b64} | base64 -d | python3 - {n} {p}".format(
-        b64=PROBE_B64, n=int(top_n), p="1" if want_pmon else "0")
 
 
 class ProbeError(Exception):
@@ -88,33 +93,143 @@ def _kill_tree(proc) -> None:
         proc.kill()
 
 
+def _pmon_has_data(text) -> bool:
+    """与 probe_script.pmon_has_data 同口径：pmon 输出里是否存在数值型利用率列。"""
+    if not text:
+        return False
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = line.split(None, 4)
+        if len(parts) >= 5 and parts[1].isdigit() and parts[3].strip("-").isdigit():
+            return True
+    return False
+
+
+class _PmonSampler:
+    """后台异步跑 `nvidia-smi pmon -c 1`，输出供下一次探针合并。
+
+    pmon 要观测满 1s（负载高时 2~3s），原先由探针自己跑，是最慢的一环，直接决定了
+    采样节奏。现在探针走 NVML 拿 GPU 指标（8 卡约 0.1s），pmon 在旁边按 INTERVAL_S
+    跑，最近一次输出经 argv 送进探针：逐进程 SM%/带宽% 最多晚一个采样周期。
+    门控（驱动未开 accounting 时停跑、6 小时重探）沿用 _PmonGate。"""
+    INTERVAL_S = 3.0
+    STALE_S = 15.0             # 这么久没拿到新输出就不再送，宁缺毋滥
+    TIMEOUT_S = 10.0
+
+    def __init__(self, run_once, gate: "_PmonGate", name: str = ""):
+        self._run_once = run_once             # async () -> str | None
+        self.gate = gate
+        self.name = name
+        self.text: str | None = None
+        self.ts = 0.0
+        self._task: asyncio.Task | None = None
+
+    def start(self):
+        if self._task is None:
+            self._task = asyncio.get_running_loop().create_task(self._loop())
+
+    async def _loop(self):
+        try:
+            while True:
+                if self.gate.want(_now()):
+                    try:
+                        text = await asyncio.wait_for(self._run_once(), self.TIMEOUT_S)
+                    except Exception:                       # noqa: BLE001
+                        text = None
+                    if text is not None:
+                        self.text, self.ts = text, time.time()
+                        msg = self.gate.observe({"pmon_ran": True, "pmon_ok": _pmon_has_data(text)}, _now())
+                        if msg:
+                            log.info("[%s] %s", self.name, msg)
+                await asyncio.sleep(self.INTERVAL_S)
+        except asyncio.CancelledError:
+            return                                          # 关停：立即结束，不让事件循环收尾卡住
+
+    def b64(self) -> str:
+        if self.text is None or time.time() - self.ts > self.STALE_S:
+            return "-"
+        return base64.b64encode(self.text.encode("utf-8", "replace")).decode("ascii")
+
+    async def stop(self):
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.gather(self._task, return_exceptions=True), 5)
+            except asyncio.TimeoutError:                   # 兜底：关停不能被采样器卡死
+                pass
+            self._task = None
+
+
 class LocalRunner:
     def __init__(self, top_n: int = 10):
         self._top_n = top_n
         self.pmon = _PmonGate()
+        self._sampler = _PmonSampler(self._pmon_once, self.pmon, "local")
+        self._proc = None                          # 常驻探针 worker（见 _ensure_worker）
 
-    async def _exec(self, payload_code: str, timeout: float) -> str:
-        # -c 代码后的 argv 会成为被 exec 探针的 sys.argv[1:]（top_n, want_pmon）
+    async def _pmon_once(self):
         proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-c", payload_code, str(self._top_n),
-            "1" if self.pmon.want(_now()) else "0",
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            start_new_session=True)                 # 独立进程组：超时可整组清理
+            "nvidia-smi", "pmon", "-c", "1", stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
         try:
-            out, err = await asyncio.wait_for(proc.communicate(), timeout)
+            out, _ = await asyncio.wait_for(proc.communicate(), self._sampler.TIMEOUT_S)
         except asyncio.TimeoutError:
             _kill_tree(proc)
-            await proc.wait()                          # reap 子进程，消除 Proactor transport 未清理噪音
-            raise ProbeError("probe timeout")
-        if proc.returncode != 0:
-            raise ProbeError("probe exit %d: %.200r" % (proc.returncode, err))
-        return out.decode("utf-8", "replace")
+            await proc.wait()
+            return None
+        except asyncio.CancelledError:
+            # 被取消（daemon 关停）时先杀掉 nvidia-smi 再退出：否则 communicate 的取消路径
+            # 会等子进程自己结束，关停被卡住（Windows Proactor 上实测挂死）
+            _kill_tree(proc)
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(proc.wait(), 3)
+            raise
+        return out.decode("utf-8", "replace") if proc.returncode == 0 else None
+
+    async def _ensure_worker(self):
+        proc = self._proc
+        if proc is not None and proc.returncode is None:
+            return proc
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", _BOOT, stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True)                 # 独立进程组：超时可整组清理
+        proc.stdin.write((_PROBE_SRC + "\n" + _SENTINEL + "\n").encode("utf-8"))
+        await proc.stdin.drain()
+        self._proc = proc
+        return proc
 
     async def run(self, timeout: float = 10.0) -> dict:
-        return _decode(await self._exec(_LOCAL_CODE, timeout))
+        self._sampler.start()
+        proc = await self._ensure_worker()
+        req = json.dumps({"top_n": self._top_n, "pmon_b64": self._sampler.b64()}) + "\n"
+        try:
+            proc.stdin.write(req.encode("utf-8"))
+            await proc.stdin.drain()
+            line = await asyncio.wait_for(proc.stdout.readline(), timeout)
+        except asyncio.TimeoutError:
+            await self._kill_worker()               # 卡死的 worker 整组清掉，下次重建
+            raise ProbeError("probe timeout")
+        except (BrokenPipeError, ConnectionResetError, OSError) as e:
+            await self._kill_worker()
+            raise ProbeError("probe worker: %s" % e)
+        if not line:
+            await self._kill_worker()
+            raise ProbeError("probe worker exited")
+        return _decode(line.decode("utf-8", "replace"))
+
+    async def _kill_worker(self):
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        _kill_tree(proc)
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(proc.wait(), 3)
 
     async def close(self):
-        pass
+        await self._sampler.stop()
+        await self._kill_worker()
 
 
 def _host_label(entry) -> str:
@@ -143,6 +258,8 @@ class SshRunner:
         self._conn = None
         self._lock = asyncio.Lock()
         self.pmon = _PmonGate()
+        self._sampler = _PmonSampler(self._pmon_once, self.pmon, getattr(entry, "name", "") or "ssh")
+        self._proc = None                          # 常驻探针 worker（见 _ensure_worker）
 
     async def _ensure_conn(self):
         if self._conn is None:
@@ -197,27 +314,50 @@ class SshRunner:
         except Exception:                      # noqa: BLE001
             log.warning("[%s] 记录主机密钥失败：%s", entry.name, kh, exc_info=True)
 
+    async def _pmon_once(self):
+        """pmon 在同一条 SSH 连接上另开通道并行执行（asyncssh 支持多路复用），
+        不占用探针那次 conn.run。"""
+        conn = await self._ensure_conn()
+        r = await conn.run("nvidia-smi pmon -c 1", timeout=self._sampler.TIMEOUT_S)
+        return r.stdout if r.exit_status == 0 and r.stdout else None
+
+    async def _ensure_worker(self):
+        """常驻 worker 在 SSH 连接上以 create_process 启动：源码经其 stdin 送入（到哨兵行），
+        之后同一条 stdin 按行收请求、stdout 按行回快照。连接断开时 worker 随之消失，重建即可。"""
+        proc = self._proc
+        if proc is not None and proc.exit_status is None:
+            return proc
+        conn = await self._ensure_conn()
+        proc = await conn.create_process("python3 -c " + shlex.quote(_BOOT))
+        proc.stdin.write(_PROBE_SRC + "\n" + _SENTINEL + "\n")
+        await proc.stdin.drain()
+        self._proc = proc
+        return proc
+
     async def run(self, timeout: float = 10.0) -> dict:
         async with self._lock:
             try:
-                conn = await self._ensure_conn()
-                # conn.run 自带 timeout；外层再留 2s 余量给其清理，超时统一转 ProbeError
-                result = await asyncio.wait_for(
-                    conn.run(_remote_cmd(self._top_n, self.pmon.want(_now())),
-                             timeout=timeout), timeout + 2)
+                self._sampler.start()
+                proc = await self._ensure_worker()
+                req = json.dumps({"top_n": self._top_n, "pmon_b64": self._sampler.b64()}) + "\n"
+                proc.stdin.write(req)
+                await proc.stdin.drain()
+                line = await asyncio.wait_for(proc.stdout.readline(), timeout + 2)
             except ProbeError:
                 raise
             except asyncio.TimeoutError:
-                await self._drop_conn()
+                await self._drop_conn()                # 卡死的 worker 随连接一起丢弃，下次重建
                 raise ProbeError("ssh: 探针执行超时（%.0fs）" % timeout)
             except Exception as e:                      # 含 asyncssh.* 与 OSError
                 await self._drop_conn()
                 raise ProbeError("ssh: %s" % e)
-        if result.exit_status != 0:
-            raise ProbeError("remote exit %d: %.200r" % (result.exit_status, result.stderr))
-        return _decode(result.stdout)
+        if not line:
+            await self._drop_conn()
+            raise ProbeError("ssh: probe worker exited")
+        return _decode(line)
 
     async def _drop_conn(self):
+        self._proc = None
         if self._conn is not None:
             try:
                 self._conn.close()
@@ -226,6 +366,7 @@ class SshRunner:
             self._conn = None
 
     async def close(self):
+        await self._sampler.stop()
         await self._drop_conn()
 
 

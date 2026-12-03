@@ -135,8 +135,8 @@ def test_nvidia_launch_fixture_mode(tmp_path):
     """fixture 目录（nvidia-smi-gpu.txt 存在）→ 不点火 Popen。"""
     (tmp_path / "nvidia-smi-gpu.txt").write_text(
         "0, T, GPU-x, 1, 2, 3, 4, 5, 6, 7, 8\n", encoding="utf-8")
-    pg, pp, pm = probe._nvidia_launch(str(tmp_path))
-    assert pg is None and pp is None and pm is None
+    pg, pp = probe._nvidia_launch(str(tmp_path))
+    assert pg is None and pp is None
     assert probe._nvidia_collect(pg) == (None, False)
 
 
