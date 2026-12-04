@@ -659,8 +659,9 @@ def collect(base="/proc", interval=0.2, top_n=10, want_pmon=True, pmon_text=None
     # read_top 遍历全部 /proc/<pid>（高负载机上 0.5s）：放到线程里与 read_cpu 的采样
     # 窗口（0.2s）重叠，不再串行相加
     box = []
-    threading.Thread(target=lambda: box.append(safe(read_top, base, top_n) or ([], [])),
-                     daemon=True).start()
+    top_th = threading.Thread(target=lambda: box.append(safe(read_top, base, top_n) or ([], [])),
+                              daemon=True)
+    top_th.start()
     cpu = safe(read_cpu, base, interval)
     mem = safe(read_mem, base)
     disks = safe(read_disks, base)
@@ -668,7 +669,8 @@ def collect(base="/proc", interval=0.2, top_n=10, want_pmon=True, pmon_text=None
     # 时间戳在网络计数器读完的这一刻打：原先在整个探针结束时打（nvidia-smi 可能又慢
     # 几秒），_net_rates 用相邻时间戳之差算速率，dt 偏大 → 速率系统性偏低
     ts = time.time()
-    top = box[0] if box else ([], [])
+    top_th.join()                               # read_top 比 0.2s 窗口慢时在这里等它：
+    top = box[0] if box else ([], [])           # 不等就会把空的 TOP 进程表发给客户端
     if lib is not None:
         gpus = safe(nvml_gpus, lib) or []
         apps = safe(nvml_procs, lib, gpus) or []

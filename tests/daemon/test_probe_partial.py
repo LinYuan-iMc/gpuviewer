@@ -100,3 +100,24 @@ async def test_worker_timeout_kills_children(tmp_path, monkeypatch):
         os.kill(pid, 9)
         pytest.fail("worker 超时后子进程 sleep(%d) 仍存活——进程组没有被清理" % pid)
     await r.close()
+
+
+def test_slow_read_top_still_lands_in_snapshot(monkeypatch):
+    """read_top 放在线程里与 read_cpu 窗口并行，但必须等它结束再组装快照：
+    漏掉 join 时 read_top 一慢（高负载机上 0.5s），TOP 进程表就是空的（线上 L40 实际发生）。"""
+    import time as _t
+
+    def slow_read_top(base, top_n):
+        _t.sleep(0.5)                               # 比 read_cpu 的 0.2s 采样窗口慢
+        return ([{"pid": 1, "user": "u", "cpu": 1.0, "mem": 1.0, "command": "init"}],
+                [{"pid": 1, "user": "u", "cpu": 1.0, "mem": 1.0, "command": "init"}])
+
+    monkeypatch.setattr(probe, "_nvml_load", lambda: None)
+    monkeypatch.setattr(probe, "read_top", slow_read_top)
+    monkeypatch.setattr(probe, "read_disks", lambda base: [])
+    monkeypatch.setattr(probe, "read_net", lambda base: [])
+    monkeypatch.setattr(probe, "_nvidia_launch", lambda base, want_pmon=True: (None, None))
+    t0 = _t.monotonic()
+    snap = probe.collect(base=str(FIX), interval=0.2, top_n=5)
+    assert len(snap["top_cpu"]) == 1 and len(snap["top_mem"]) == 1
+    assert _t.monotonic() - t0 >= 0.5                # 确实等了慢的那一步
